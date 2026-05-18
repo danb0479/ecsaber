@@ -8,7 +8,7 @@
 module bifourier_arome_legacy_mod
 
 use fckit_configuration_module, only: fckit_configuration
-use kinds, only: kind_int, kind_real
+use tools_kinds, only: kind_int, kind_real
 
 implicit none
 
