@@ -26,6 +26,7 @@
 #include "oops/util/Logger.h"
 
 #include "saber/bump/type_bump_parameters.h"
+#include "saber/oops/Utilities.h"
 
 namespace saber {
 namespace bump {
@@ -44,12 +45,12 @@ BUMP::BUMP(const oops::GeometryData & geometryData,
   oops::Log::trace() << classname() << "::BUMP starting" << std::endl;
 
   // Get number of MPI tasks and OpenMP threads
-  std::string mpi(std::to_string(comm_.size()));
-  std::string omp("1");
+  const size_t mpi = comm_.size();
+  size_t omp = 1;
 #ifdef _OPENMP
   # pragma omp parallel
   {
-    omp = std::to_string(omp_get_num_threads());
+    omp = omp_get_num_threads();
   }
 #endif
   oops::Log::info() << "Info     :"
@@ -59,10 +60,7 @@ BUMP::BUMP(const oops::GeometryData & geometryData,
   oops::Log::info() << "Info     : +++ OpenMP threads: " << omp << std::endl;
 
   // Initialization
-  nens_ = 0;
-  if (covarConf_.has("ensemble configuration")) {
-    nens_ = covarConf_.getSubConfiguration("ensemble configuration").getInt("ensemble size");
-  }
+  nens_ = getNensFromConfig(covarConf_);
   iterativeEnsembleLoading_ = covarConf_.getBool("iterative ensemble loading", false);
 
   // Case where size are specified in the BUMP configuration
@@ -103,8 +101,7 @@ BUMP::BUMP(const oops::GeometryData & geometryData,
     grid = util::mergeConfigs(grid, bumpConf_);
 
     // Replace patterns
-    util::seekAndReplace(grid, "_MPI_", mpi);
-    util::seekAndReplace(grid, "_OMP_", omp);
+    setMPI(grid, mpi, omp);
 
     // New files
     if (jgrid > 0) {
@@ -470,16 +467,13 @@ void BUMP::writeAtlasFiles() const {
     std::vector<eckit::LocalConfiguration> outputAtlasFilesConf
       = bumpConf_.getSubConfigurations("output atlas files");
     for (const auto & output : this->fieldsToWrite(outputAtlasFilesConf)) {
-      // Get file configuration
-      eckit::LocalConfiguration file = this->getFileConf(comm_, output.first);
-
       // Print FieldSet norm
       oops::Log::test() << "+++ Norm of output parameter " << output.second.name() << ": "
                         << output.second.norm(vars_)
                         << std::endl;
 
       // Write FieldSet
-      output.second.write(file);
+      output.second.write(output.first);
     }
   }
 
@@ -610,30 +604,6 @@ void BUMP::inverseMultiplyStdDev(oops::FieldSet3D & fset) const {
 
 // -----------------------------------------------------------------------------
 
-void BUMP::randomizeNicas(oops::FieldSet3D & fset) const {
-  oops::Log::trace() << classname() << "::randomizeNicas starting" << std::endl;
-
-  for (size_t jgrid = 0; jgrid < keyBUMP_.size(); ++jgrid) {
-    bump_randomize_f90(keyBUMP_[jgrid], fset.get());
-  }
-
-  oops::Log::trace() << classname() << "::randomizeNicas done" << std::endl;
-}
-
-// -----------------------------------------------------------------------------
-
-void BUMP::multiplyNicas(oops::FieldSet3D & fset) const {
-  oops::Log::trace() << classname() << "::multiplyNicas starting" << std::endl;
-
-  for (size_t jgrid = 0; jgrid < keyBUMP_.size(); ++jgrid) {
-    bump_apply_nicas_f90(keyBUMP_[jgrid], fset.get());
-  }
-
-  oops::Log::trace() << classname() << "::multiplyNicas done" << std::endl;
-}
-
-// -----------------------------------------------------------------------------
-
 void BUMP::filterNicas(oops::FieldSet3D & fset) const {
   oops::Log::trace() << classname() << "::filterNicas starting" << std::endl;
 
@@ -686,6 +656,23 @@ size_t BUMP::getCvSize() const {
 
 // -----------------------------------------------------------------------------
 
+void BUMP::randomCv(atlas::Field & cv,
+                    const size_t & offset) const {
+  oops::Log::trace() << classname() << "::randomCv starting" << std::endl;
+
+  int index = offset;
+  for (unsigned int jgrid = 0; jgrid < keyBUMP_.size(); ++jgrid) {
+    bump_random_cv_f90(keyBUMP_[jgrid], cv.get(), index);
+    int nTmp;
+    bump_get_cv_size_f90(keyBUMP_[jgrid], nTmp);
+    index += nTmp;
+  }
+
+  oops::Log::trace() << classname() << "::randomCv done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
 void BUMP::multiplyNicasSqrt(const atlas::Field & cv,
                              oops::FieldSet3D & fset,
                              const size_t & offset) const {
@@ -727,12 +714,12 @@ eckit::LocalConfiguration BUMP::getFileConf(const eckit::mpi::Comm & comm,
   oops::Log::trace() << classname() << "::getFileConf starting" << std::endl;
 
   // Get number of MPI tasks and OpenMP threads
-  std::string mpi(std::to_string(comm_.size()));
-  std::string omp("1");
+  const size_t mpi = comm.size();
+  size_t omp = 1;
 #ifdef _OPENMP
   # pragma omp parallel
   {
-    omp = std::to_string(omp_get_num_threads());
+    omp = omp_get_num_threads();
   }
 #endif
 
@@ -740,8 +727,7 @@ eckit::LocalConfiguration BUMP::getFileConf(const eckit::mpi::Comm & comm,
   eckit::LocalConfiguration file = conf.getSubConfiguration("file");
 
   // Replace patterns
-  util::seekAndReplace(file, "_MPI_", mpi);
-  util::seekAndReplace(file, "_OMP_", omp);
+  setMPI(file, mpi, omp);
 
   oops::Log::trace() << classname() << "::getFileConf done" << std::endl;
   return file;

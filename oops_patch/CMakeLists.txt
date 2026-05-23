@@ -32,7 +32,6 @@ if( ENABLE_MKL )
 else()
     set( MKL_FOUND FALSE )
 endif()
-
 if( MKL_FOUND )
     set( LAPACK_LIBRARIES ${MKL_LIBRARIES} )
 else()
@@ -46,71 +45,19 @@ find_package( Eigen3 REQUIRED NO_MODULE HINTS
 if(OPENMP)
   find_package( OpenMP REQUIRED COMPONENTS CXX Fortran )
 endif()
-
 find_package( MPI REQUIRED COMPONENTS C CXX Fortran )
-
 find_package( NetCDF REQUIRED COMPONENTS C Fortran )
-
-# The ecbuild FindNetCDF.cmake used in this build finds NetCDF and defines
-# NETCDF_CONFIG_EXECUTABLE, NetCDF_C_LIBRARY, NetCDF_Fortran_LIBRARY, etc.,
-# but it does not define a Boolean variable named NETCDF4_PARALLEL.
-#
-# Therefore, do not test:
-#
-#   if( NOT NETCDF4_PARALLEL )
-#
-# because an undefined variable is evaluated as false by CMake, which causes a
-# false fatal error even when a parallel NetCDF installation has been found.
-#
-# Instead, query the nc-config executable corresponding to the NetCDF
-# installation that CMake has just found.
-if( DEFINED NETCDF_CONFIG_EXECUTABLE AND EXISTS "${NETCDF_CONFIG_EXECUTABLE}" )
-
-  execute_process(
-    COMMAND "${NETCDF_CONFIG_EXECUTABLE}" --has-parallel4
-    RESULT_VARIABLE _netcdf_has_parallel4_result
-    OUTPUT_VARIABLE _netcdf_has_parallel4
-    ERROR_VARIABLE  _netcdf_has_parallel4_error
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_STRIP_TRAILING_WHITESPACE
-  )
-
-  message( STATUS "NetCDF nc-config: ${NETCDF_CONFIG_EXECUTABLE}" )
-  message( STATUS "NetCDF nc-config --has-parallel4: ${_netcdf_has_parallel4}" )
-
-  if( NOT _netcdf_has_parallel4_result EQUAL 0 )
-    message( FATAL_ERROR
-      "Could not determine NetCDF parallel support using "
-      "${NETCDF_CONFIG_EXECUTABLE} --has-parallel4. "
-      "Command returned ${_netcdf_has_parallel4_result}. "
-      "Error output: ${_netcdf_has_parallel4_error}" )
-  endif()
-
-  if( NOT _netcdf_has_parallel4 STREQUAL "yes" )
-    message( FATAL_ERROR
-      "Missing PARALLEL feature for NetCDF. "
-      "${NETCDF_CONFIG_EXECUTABLE} --has-parallel4 returned "
-      "'${_netcdf_has_parallel4}' instead of 'yes'." )
-  endif()
-
-else()
-
-  message( FATAL_ERROR
-    "Could not find nc-config to verify NetCDF parallel support. "
-    "NETCDF_CONFIG_EXECUTABLE='${NETCDF_CONFIG_EXECUTABLE}'." )
-
-endif()
-
+#if( NOT NETCDF4_PARALLEL )
+#  message( FATAL_ERROR "Missing PARALLEL feature for NetCDF" )
+#endif()
 find_package( Boost 1.64.0 REQUIRED )
 include_directories(${Boost_INCLUDE_DIRS})
-
 find_package( eckit 1.17.1 REQUIRED COMPONENTS MPI )
 find_package( fckit 0.9.5 REQUIRED )
-
 if(OpenMP_FOUND)
-    find_package( atlas 0.33.0 REQUIRED COMPONENTS OMP OMP_Fortran )
+    find_package( atlas 0.35.0 REQUIRED COMPONENTS OMP OMP_Fortran )
 else()
-    find_package( atlas 0.33.0 REQUIRED )
+    find_package( atlas 0.35.0 REQUIRED )
 endif()
 
 if( atlas_VERSION VERSION_GREATER_EQUAL "0.39.0" )
@@ -123,6 +70,7 @@ find_package( oops REQUIRED )
 ## Sources
 add_subdirectory( src )
 add_subdirectory( tools )
+add_subdirectory( qg/mains )
 
 ## Global tests
 ecbuild_add_test( TARGET ${PROJECT_NAME}_coding_norms

@@ -96,31 +96,32 @@ background error:
         zero padding: 6
       localization:
         localization method: SABER
-        multivariate strategy: duplicated and weighted
-        groups:
-        - group name: group1
-          variables:
-          - eastward_wind
-          - northward_wind
-          - air_horizontal_streamfunction
-          default off-diagonal weight: 0.3
-          specific off-diagonal weights:
-          - variables pair:
+        saber central block:
+          multivariate strategy: duplicated and weighted
+          groups:
+          - group name: group1
+            variables:
             - eastward_wind
             - northward_wind
-            value: 0.5
-          saber central block:
-            saber block name: BUMP_NICAS
-            read:
-              general:
-                testing: true
-                universe length-scale: 10000.0e3
-              io:
-                data directory: testdata
-                files prefix: dirac_localization_bump_4/_MPI_-_OMP_
-              drivers:
-                multivariate strategy: univariate
-                read local nicas: true
+            - air_horizontal_streamfunction
+            default off-diagonal weight: 0.3
+            specific off-diagonal weights:
+            - variables pair:
+              - eastward_wind
+              - northward_wind
+              value: 0.5
+            saber central block:
+              saber block name: BUMP_NICAS
+              read:
+                general:
+                  testing: true
+                  universe length-scale: 10000.0e3
+                io:
+                  data directory: testdata
+                  files prefix: dirac_localization_bump_4/_MPI_-_OMP_
+                drivers:
+                  multivariate strategy: univariate
+                  read local nicas: true
     weight:
       value: 0.25
   - covariance:
@@ -128,7 +129,6 @@ background error:
       covariance type: ensemble
       adjoint test: true
       square-root test: true
-      square-root tolerance: 1.0e-10
       ensemble:
         members from template:
           template:
@@ -180,7 +180,6 @@ background error:
       covariance type: ensemble
       adjoint test: true
       square-root test: true
-      square-root tolerance: 1.0e-10
       ensemble:
         members from template:
           template:
@@ -194,31 +193,32 @@ background error:
           nmembers: 25
           zero padding: 6
       localization:
-        multivariate strategy: duplicated and weighted
-        groups:
-        - group name: group1
-          variables:
-          - eastward_wind
-          - northward_wind
-          - air_horizontal_streamfunction
-          default off-diagonal weight: 0.3
-          specific off-diagonal weights:
-          - variables pair:
+        saber central block:
+          multivariate strategy: duplicated and weighted
+          groups:
+          - group name: group1
+            variables:
             - eastward_wind
             - northward_wind
-            value: 0.5
-          saber central block:
-            saber block name: BUMP_NICAS
-            read:
-              general:
-                testing: true
-                universe length-scale: 10000.0e3
-              io:
-                data directory: testdata
-                files prefix: dirac_localization_bump_4/_MPI_-_OMP_
-              drivers:
-                multivariate strategy: univariate
-                read local nicas: true
+            - air_horizontal_streamfunction
+            default off-diagonal weight: 0.3
+            specific off-diagonal weights:
+            - variables pair:
+              - eastward_wind
+              - northward_wind
+              value: 0.5
+            saber central block:
+              saber block name: BUMP_NICAS
+              read:
+                general:
+                  testing: true
+                  universe length-scale: 10000.0e3
+                io:
+                  data directory: testdata
+                  files prefix: dirac_localization_bump_4/_MPI_-_OMP_
+                drivers:
+                  multivariate strategy: univariate
+                  read local nicas: true
     weight:
       value: 0.25
 dirac:
@@ -235,7 +235,6 @@ dirac:
   - eastward_wind
   - air_horizontal_streamfunction
 output dirac:
-  mpi pattern: '%MPI%'
-  filepath: testdata/dirac_localization_bump_4/%MPI%_dirac_%id%
+  filepath: testdata/dirac_localization_bump_4/_MPI_-_OMP__dirac_%id%
 test:
   reference filename: testref/dirac_localization_bump_4.ref

@@ -32,7 +32,7 @@ background error:
         multivariate strategy: univariate
         compute nicas: true
       nicas:
-        resolution: 4.0
+        resolution: 5
         explicit length-scales: true
         horizontal length-scale:
         - groups:
@@ -61,6 +61,7 @@ background error:
         read global psichitouv: true
       psichitouv:
         dipole test: true
+parallel subwindows: false
 dirac:
 - lon:
   - 0.0
@@ -72,10 +73,8 @@ dirac:
   - eastward_wind
 - {}
 output dirac:
-  states:
-  - mpi pattern: '%MPI%'
-    filepath: testdata/dirac_bump_9/%MPI%_dirac_%id%_12
-  - mpi pattern: '%MPI%'
-    filepath: testdata/dirac_bump_9/%MPI%_dirac_%id%_18
+  increment:
+  - filepath: testdata/dirac_bump_9/_MPI_-_OMP__dirac_%id%_12
+  - filepath: testdata/dirac_bump_9/_MPI_-_OMP__dirac_%id%_18
 test:
   reference filename: testref/dirac_bump_9.ref

@@ -1,6 +1,6 @@
---- /home/benjaminm/code/oops-bundle/ecsaber/saber/src/saber/blocks/SaberEnsembleBlockChain.h.tmp.bak	2026-01-14 17:20:46.390403598 +0100
-+++ /home/benjaminm/code/oops-bundle/ecsaber/saber/src/saber/blocks/SaberEnsembleBlockChain.h	2026-01-14 15:33:14.983897645 +0100
-@@ -17,9 +17,10 @@
+--- /home/benjaminm/code/ecsaber/bundle/ecsaber/saber/src/saber/blocks/SaberEnsembleBlockChain.h.tmp.bak	2026-02-24 10:27:53.387802254 +0100
++++ /home/benjaminm/code/ecsaber/bundle/ecsaber/saber/src/saber/blocks/SaberEnsembleBlockChain.h	2026-02-24 10:28:38.615220299 +0100
+@@ -18,9 +18,10 @@
  
  #include "oops/base/FieldSet4D.h"
  #include "oops/base/FieldSets.h"
@@ -13,62 +13,95 @@
  #include "oops/util/FieldSetHelpers.h"
  #include "oops/util/Logger.h"
  #include "oops/util/Random.h"
-@@ -92,7 +93,7 @@
-                        oops::FieldSets & fsetEns,
-                        const eckit::LocalConfiguration & covarConf,
-                        const eckit::Configuration & conf)
--  : outerFunctionSpace_(geom.functionSpace()), outerVariables_(outerVars),
-+  : outerFunctionSpace_(geom.geometry().functionSpace()), outerVariables_(outerVars),
-     ensemble_(fsetEns), ctlVecSize_(0) {
+@@ -226,8 +227,8 @@
+                                                  oops::FieldSet4D & fset4dXb,
+                                                  oops::FieldSet4D & fset4dFg,
+                                                  const eckit::Configuration & conf)
+-  : comm_(geom.getComm()),
+-    outerFunctionSpace_(geom.functionSpace()),
++  : comm_(geom.geometry().getComm()),
++    outerFunctionSpace_(geom.geometry().functionSpace()),
+     outerVariables_(outerVars) {
    oops::Log::trace() << "SaberEnsembleBlockChain ctor starting" << std::endl;
  
-@@ -118,7 +119,7 @@
+@@ -300,7 +301,7 @@
    oops::JediVariables currentOuterVars = outerBlockChain_ ?
                                       outerBlockChain_->innerVars() : outerVars;
    const oops::GeometryData & currentOuterGeom = outerBlockChain_ ?
--                                     outerBlockChain_->innerGeometryData() : geom.generic();
+-                                   outerBlockChain_->innerGeometryData() : geom.generic();
 +                                     outerBlockChain_->innerGeometryData() : util::geomData(geom);
  
-   // Get parameters:
-   SaberCentralBlockParametersWrapper saberCentralBlockParamsWrapper;
-@@ -156,7 +157,7 @@
-   eckit::LocalConfiguration centralBlockConf = conf.getSubConfiguration("saber central block");
-   const double inflationValue = centralBlockConf.getDouble("inflation value", 1);
+   // Get active variables
+   const oops::JediVariables activeVars = currentOuterVars;
+@@ -328,7 +329,7 @@
+   // Read inflation field
+   const double inflationValue = params.inflationValue;
    oops::Log::info() << "Info     : Read inflation field" << std::endl;
 -  oops::FieldSet3D inflationField(fset4dXb[0].validTime(), geom.getComm());
 +  oops::FieldSet3D inflationField(fset4dXb[0].validTime(), geom.geometry().getComm());
-   // Read ATLAS inflation file
-   if (centralBlockConf.has("inflation field.atlas file")) {
-     eckit::LocalConfiguration inflationConf =
-@@ -179,11 +180,11 @@
-     // Copy file
-     // Read fieldsets as increments
-     // Create increment
--    oops::Increment<MODEL> dx(geom, activeVars, fset4dXb[0].validTime());
-+    oops::Increment<MODEL> dx(geom, util::templatedVars<MODEL>(activeVars), fset4dXb[0].validTime());
-     dx.read(inflationConf);
-     oops::Log::test() << "Norm of input parameter inflation"
-                       << ": " << dx.norm() << std::endl;
--    inflationField.deepCopy(dx.fieldSet());
-+    inflationField.deepCopy(dx.increment().fieldSet());
+   if (params.inflationField.value()) {
+     const auto & inflationParams = *params.inflationField.value();
+     // Read ATLAS inflation file
+@@ -351,11 +352,11 @@
+       // Copy file
+       // Read fieldsets as increments
+       // Create increment
+-      oops::Increment<MODEL> dx(geom, activeVars, fset4dXb[0].validTime());
++      oops::Increment<MODEL> dx(geom, util::templatedVars<MODEL>(activeVars), fset4dXb[0].validTime());
+       dx.read(inflationConf);
+       oops::Log::test() << "Norm of input parameter inflation"
+                         << ": " << dx.norm() << std::endl;
+-      inflationField.deepCopy(dx.fieldSet());
++      inflationField.deepCopy(dx.increment().fieldSet());
+     }
    }
  
-   // Apply inflation on ensemble members
-@@ -248,7 +249,7 @@
-   }
+@@ -472,7 +473,7 @@
  
-   const oops::GeometryData & localizationOuterGeomData = outerBlockChain_ ?
--              outerBlockChain_->innerGeometryData() : geom.generic();
-+              outerBlockChain_->innerGeometryData() : util::geomData(geom);
+     // Get interpolator outer geometry data
+     const oops::GeometryData & interpolatorOuterGeomData = outerBlockChain_ ?
+-      outerBlockChain_->innerGeometryData() : geom.generic();
++      outerBlockChain_->innerGeometryData() : util::geomData(geom);
  
-   // Localization
-   const auto & locConf = saberCentralBlockParams.localization.value();
-@@ -260,7 +261,7 @@
+     // Interpolator outer block chain
+     if (scaleParams.interpolatorParams.value()) {
+@@ -534,7 +535,7 @@
  
-     // Check consistency of `geom` and the current geometry
-     const auto & currentFspace = localizationOuterGeomData.functionSpace();
--    if (util::getGridUid(geom.functionSpace()) != util::getGridUid(currentFspace)) {
-+    if (util::getGridUid(geom.geometry().functionSpace()) != util::getGridUid(currentFspace)) {
-       oops::Log::info() << "Info     : Localization and ensemble are on different "
-                            "functionSpaces, building localization with generic "
-                            "constructor" << std::endl;
+       // Check consistency of `geom` and the current geometry
+       const auto & currentFspace = filterOuterGeomData.functionSpace();
+-      if (util::getGridUid(geom.functionSpace()) != util::getGridUid(currentFspace)) {
++      if (util::getGridUid(geom.geometry().functionSpace()) != util::getGridUid(currentFspace)) {
+         oops::Log::info() << "Info     : Localization and ensemble are on different "
+                              "functionSpaces, building localization with generic "
+                              "constructor" << std::endl;
+@@ -675,7 +676,7 @@
+           // Get current geometry
+           const oops::GeometryData & ensGeom = scaleData.interpolator() ?
+             scaleData.interpolator()->innerGeometryData() : outerBlockChain_ ?
+-            outerBlockChain_->innerGeometryData() : geom.generic();
++            outerBlockChain_->innerGeometryData() : util::geomData(geom);
+ 
+           // Read ensemble using generic reader
+           scaleData.ensemble() = std::make_unique<oops::FieldSets>(readEnsemble(
+@@ -687,7 +688,7 @@
+           // Check geometry consistency
+           if (outerBlockChain_) {
+             ASSERT(util::getGridUid(outerBlockChain_->innerGeometryData().functionSpace())
+-              == util::getGridUid(geom.functionSpace()));
++              == util::getGridUid(geom.geometry().functionSpace()));
+           }
+ 
+           // No interpolator allowed
+@@ -731,10 +732,10 @@
+         for (size_t ie = 0; ie < ne; ++ie) {
+           // Should be on the model geometry!
+           auto pert = oops::Increment<MODEL>(geom,
+-                                             scaleData.localization()->outerVariables(),
++                                             util::templatedVars<MODEL>(scaleData.localization()->outerVariables()),
+                                              fset4dXb.times()[0]);
+           pert.zero();
+-          pert.fromFieldSet((*scaleData.ensemble())(0, ie).fieldSet());
++          pert.increment().fromFieldSet((*scaleData.ensemble())(0, ie).fieldSet());
+ 
+           eckit::LocalConfiguration mConfMem(mConf);
+           util::setMember(mConfMem, ie+1);

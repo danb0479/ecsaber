@@ -3,8 +3,8 @@ geometry:
   function space: StructuredColumns
   grid:
     type : regional
-    nx : 73
-    ny : 51
+    nx : 74
+    ny : 52
     dx : 2.5e3
     dy : 2.5e3
     lonlat(centre) : [9.9, 56.3]
@@ -61,7 +61,6 @@ dirac:
   - geographical_x_wind
   - geographical_y_wind
 output dirac:
-  mpi pattern: '%MPI%'
-  filepath: testdata/dirac_bifourier_vordivtouv_1/%MPI%_dirac_%id%
+  filepath: testdata/dirac_bifourier_vordivtouv_1/_MPI_-_OMP__dirac_%id%
 test:
   reference filename: testref/dirac_bifourier_vordivtouv_1.ref

@@ -1,5 +1,5 @@
---- /home/benjaminm/code/oops-bundle/ecsaber/saber/src/saber/oops/ProcessPerts.h.tmp.bak	2026-01-14 17:39:55.420560800 +0100
-+++ /home/benjaminm/code/oops-bundle/ecsaber/saber/src/saber/oops/ProcessPerts.h	2026-01-14 17:33:36.595244604 +0100
+--- /home/benjaminm/code/ecsaber/bundle/ecsaber/saber/src/saber/oops/ProcessPerts.h.tmp.bak	2026-05-21 14:02:47.548387919 +0200
++++ /home/benjaminm/code/ecsaber/bundle/ecsaber/saber/src/saber/oops/ProcessPerts.h	2026-05-21 14:05:48.427852620 +0200
 @@ -8,6 +8,7 @@
  #pragma once
  
@@ -8,7 +8,7 @@
  #include <map>
  #include <memory>
  #include <sstream>
-@@ -19,12 +20,13 @@
+@@ -19,12 +20,12 @@
  #include "eckit/exception/Exceptions.h"
  
  #include "oops/base/FieldSets.h"
@@ -18,7 +18,6 @@
 -#include "oops/base/ModelSpaceCovarianceBase.h"
 -#include "oops/base/State.h"
 -#include "oops/base/Variables.h"
-+#include "oops/base/Increment4D.h"
 +#include "oops/base/State4D.h"
 +#include "oops/interface/Geometry.h"
 +#include "oops/interface/Increment.h"
@@ -28,7 +27,7 @@
  #include "oops/mpi/mpi.h"
  #include "oops/runs/Application.h"
  #include "oops/util/ConfigFunctions.h"
-@@ -38,6 +40,9 @@
+@@ -38,6 +39,9 @@
  
  #include "saber/blocks/SaberParametricBlockChain.h"
  #include "saber/oops/ErrorCovarianceParameters.h"
@@ -38,27 +37,19 @@
  #include "saber/oops/Utilities.h"
  
  namespace saber {
-@@ -149,12 +154,12 @@
-   typedef BandParameters<MODEL>                          BandParameters_;
- 
-   /// Geometry parameters.
--  oops::RequiredParameter<eckit::LocalConfiguration> geometry{"geometry", this};
-+  oops::RequiredParameter<eckit::LocalConfiguration> geometry{"resolution", this};
- 
+@@ -147,7 +151,7 @@
    /// Background parameters.
--  oops::RequiredParameter<eckit::LocalConfiguration> background{"background", this};
-+  oops::RequiredParameter<eckit::LocalConfiguration> background{"Background", this};
+   oops::RequiredParameter<eckit::LocalConfiguration> background{"background", this};
  
 -  oops::RequiredParameter<oops::JediVariables> inputVariables{"input variables", this};
 +  oops::RequiredParameter<eckit::LocalConfiguration> inputVariables{"input variables", this};
  
    oops::RequiredParameter<std::vector<BandParameters_>> bands{"bands", this};
  
-@@ -170,44 +175,73 @@
+@@ -165,24 +169,24 @@
    typedef oops::CovarianceFactory<MODEL>                    CovarianceFactory_;
    typedef oops::Geometry<MODEL>                             Geometry_;
    typedef oops::Increment<MODEL>                            Increment_;
-+  typedef oops::Increment4D<MODEL>                          Increment4D_;
 +  typedef oops::Model<MODEL>                                Model_;
    typedef oops::State<MODEL>                                State_;
    typedef oops::State4D<MODEL>                              State4D_;
@@ -78,35 +69,21 @@
  
 -  int execute(const eckit::Configuration & fullConfig) const override {
 +  int execute(const eckit::Configuration & fullConfig) const {
-     // Deserialize parameters
-     ProcessPertsParameters_ params;
-     params.deserialize(fullConfig);
- 
      // Define space and time communicators
 -    const eckit::mpi::Comm * commSpace = &this->getComm();
 -    const eckit::mpi::Comm * commTime = &oops::mpi::myself();
 +    const eckit::mpi::Comm * commSpace = &eckit::mpi::comm();
-+
-+    // Get number of MPI tasks and OpenMP threads
-+    size_t ntasks = commSpace->size();
-+    size_t nthreads = 1;
-+#ifdef _OPENMP
-+    # pragma omp parallel
-+    {
-+      nthreads = omp_get_num_threads();
-+    }
-+#endif
-+
-+    // Replace patterns in full configuration and deserialize parameters
-+    eckit::LocalConfiguration fullConfigUpdated(fullConfig);
-+    util::seekAndReplace(fullConfigUpdated, "_MPI_", std::to_string(ntasks));
-+    util::seekAndReplace(fullConfigUpdated, "_OMP_", std::to_string(nthreads));
-+    params.deserialize(fullConfigUpdated);
-+
+ 
+     // Replace patterns in full configuration and deserialize parameters
+     eckit::LocalConfiguration fullConfigUpdated(fullConfig);
+@@ -200,21 +204,33 @@
+     ProcessPertsParameters_ params;
+     params.deserialize(fullConfigUpdated);
+ 
 +    // Set precision for test channel
 +    oops::Log::test() << std::scientific
 +                      << std::setprecision(std::numeric_limits<double>::digits10+1);
- 
++
      // Setup geometry
 -    const Geometry_ geom(params.geometry, *commSpace, *commTime);
 +    const Geometry_ geom(params.geometry);
@@ -129,7 +106,7 @@
  
 -    oops::JediVariables incVars = params.inputVariables;
 +    const Variables_ incVarsT(params.inputVariables);
-+    oops::JediVariables incVars(incVarsT.variables().variablesList());
++    oops::JediVariables incVars(incVarsT.variables().variables());
  
      // Initialize outer variables
 -    const std::vector<std::size_t> vlevs = geom.variableSizes(incVars);
@@ -137,12 +114,17 @@
      for (std::size_t i = 0; i < vlevs.size() ; ++i) {
        incVars[i].setLevels(vlevs[i]);
      }
-@@ -363,10 +397,10 @@
-           eckit::LocalConfiguration gconf = it->second;
-           util::setMember(gconf, jm+1);
-           setConcatenatedString(fullConfig,
--                                std::vector<std::string>{"geometry", "grid"},
-+                                std::vector<std::string>{"resolution", "grid"},
+@@ -234,7 +250,7 @@
+     // Read input ensemble
+     oops::FieldSets fsetEnsI = readEnsemble<MODEL>(geom,
+                                                    incVars,
+-                                                   xx.times(), xx.commTime(), xx.commEns(),
++                                                   xx.times(), eckit::mpi::self(), eckit::mpi::self(),
+                                                    fullConfigUpdated);
+     int nincrements = fsetEnsI.ens_size();
+ 
+@@ -380,7 +396,7 @@
+                                 std::vector<std::string>{"geometry", "grid"},
                                  "grid pattern",
                                  gconf);
 -          util::writeFieldSet(geom.getComm(), gconf, fset4dDx[0].fieldSet());
@@ -150,22 +132,16 @@
          }
  
          if (auto it{modelWriteConfs.find(b)}; it != std::end(modelWriteConfs)) {
-@@ -374,13 +408,14 @@
+@@ -388,10 +404,10 @@
  
            // Should be on the model geometry!
            auto pert = Increment_(geom,
 -                                 fset4dDx[0].variables(),
-+                                 util::templatedVars<MODEL>(fset4dDxI[0].variables()),
++                                 util::templatedVars<MODEL>(fset4dDx[0].variables()),
                                   time);
            pert.zero();
 -          pert.fromFieldSet(fset4dDx[0].fieldSet());
 +          pert.increment().fromFieldSet(fset4dDx[0].fieldSet());
  
--          util::setMember(mconf, jm+1);
--          pert.write(mconf);
-+          eckit::LocalConfiguration writeParams = mconf;
-+          util::setMember(writeParams, jm+1);
-+          pert.write(writeParams);
-         }
-       }
-     }
+           util::setMember(mconf, jm+1);
+           pert.write(mconf);

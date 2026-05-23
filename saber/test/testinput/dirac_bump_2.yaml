@@ -109,9 +109,9 @@ background error:
       value: 0.5
   - covariance:
       covariance model: SABER
+      covariance type: ensemble
       adjoint test: true
       square-root test: true
-      square-root tolerance: 1.0e-10
       ensemble:
         members from template:
           template:
@@ -129,37 +129,35 @@ background error:
           pattern: '%mem%'
           nmembers: 25
           zero padding: 6
-      saber central block:
-        saber block name: Ensemble
-        inflation value: 1.2
-        inflation field:
+      inflation value: 1.2
+      inflation field:
+        model file:
+          filepath: testdata/convertstate_constant/inflation
+      ensemble transform:
+      - saber block name: ID
+      - saber block name: StdDev
+        read:
           model file:
-            filepath: testdata/convertstate_constant/inflation
-        ensemble transform:
-          saber outer blocks:
-          - saber block name: ID
-          - saber block name: StdDev
-            read:
-              model file:
-                filepath: testdata/convertstate_constant/ensemble_transform
-        localization:
-          saber central block:
-            saber block name: BUMP_NICAS
-            read:
-              general:
-                testing: true
-              io:
-                data directory: testdata
-                files prefix: dirac_bump_2/_MPI_-_OMP_
-                alias:
-                - in code: common
-                  in file: air_horizontal_streamfunction
-                overriding nicas file: error_covariance_training_bump_hdiag-nicas_1/_MPI_-_OMP__nicas
-              drivers:
-                multivariate strategy: duplicated
-                read local nicas: true
+            filepath: testdata/convertstate_constant/ensemble_transform
+      localization:
+        saber central block:
+          saber block name: BUMP_NICAS
+          read:
+            general:
+              testing: true
+            io:
+              data directory: testdata
+              files prefix: dirac_bump_2/_MPI_-_OMP_
+              alias:
+              - in code: common
+                in file: air_horizontal_streamfunction
+              overriding nicas file: error_covariance_training_bump_hdiag-nicas_1/_MPI_-_OMP__nicas
+            drivers:
+              multivariate strategy: duplicated
+              read local nicas: true
     weight:
       value: 0.5
+parallel subwindows: false
 dirac:
 - lon:
   - 0.0
@@ -172,9 +170,7 @@ dirac:
 - {}
 output dirac:
   states:
-  - mpi pattern: '%MPI%'
-    filepath: testdata/dirac_bump_2/%MPI%_dirac_%id%_12
-  - mpi pattern: '%MPI%'
-    filepath: testdata/dirac_bump_2/%MPI%_dirac_%id%_18
+  - filepath: testdata/dirac_bump_2/_MPI_-_OMP__dirac_%id%_12
+  - filepath: testdata/dirac_bump_2/_MPI_-_OMP__dirac_%id%_18
 test:
   reference filename: testref/dirac_bump_2.ref

@@ -79,8 +79,7 @@ class BifourierSpectralVorDivToGridWind : public SaberOuterBlockBase {
                                     const oops::FieldSet3D &);
   virtual ~BifourierSpectralVorDivToGridWind() = default;
 
-  const oops::GeometryData & innerGeometryData() const override
-    {return *innerGeometryData_;}
+  const oops::GeometryData & innerGeometryData() const override;
   const oops::JediVariables & innerVars() const override
     {return innerVars_;}
 
@@ -100,9 +99,6 @@ class BifourierSpectralVorDivToGridWind : public SaberOuterBlockBase {
 
   // Inner variables
   oops::JediVariables innerVars_;
-
-  // Outer variables
-  const oops::JediVariables outerVars_;
 
   // Parameters
   Parameters_ params_;

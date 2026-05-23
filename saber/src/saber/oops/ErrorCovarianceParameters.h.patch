@@ -1,0 +1,11 @@
+--- /home/benjaminm/code/ecsaber/bundle/ecsaber/saber/src/saber/oops/ErrorCovarianceParameters.h.tmp.bak	2026-03-02 14:06:07.577077411 +0100
++++ /home/benjaminm/code/ecsaber/bundle/ecsaber/saber/src/saber/oops/ErrorCovarianceParameters.h	2026-03-02 14:06:26.927198827 +0100
+@@ -52,7 +52,7 @@
+   /// ModelSpaceCovarianceBase class parameters
+ 
+   // Covariance model
+-  oops::OptionalParameter<std::string> covarianceModel{"covariance model", this};
++  oops::OptionalParameter<std::string> covarianceModel{"covariance", this};
+ 
+   // Randomization size
+   oops::Parameter<size_t> randomizationSize{"randomization size", 0, this};

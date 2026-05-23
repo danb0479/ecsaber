@@ -1,5 +1,5 @@
---- /home/benjaminm/code/oops-bundle/ecsaber/saber/src/saber/oops/ErrorCovarianceToolbox.h.tmp.bak	2026-01-14 15:26:59.395603339 +0100
-+++ /home/benjaminm/code/oops-bundle/ecsaber/saber/src/saber/oops/ErrorCovarianceToolbox.h	2026-01-14 15:14:16.293275404 +0100
+--- /home/benjaminm/code/ecsaber/bundle/ecsaber/saber/src/saber/oops/ErrorCovarianceToolbox.h.tmp.bak	2026-05-21 14:02:47.672388808 +0200
++++ /home/benjaminm/code/ecsaber/bundle/ecsaber/saber/src/saber/oops/ErrorCovarianceToolbox.h	2026-05-21 14:09:07.715772399 +0200
 @@ -26,17 +26,16 @@
  #include "eckit/exception/Exceptions.h"
  #include "eckit/mpi/Comm.h"
@@ -25,45 +25,20 @@
  #include "oops/runs/Application.h"
  #include "oops/util/ConfigFunctions.h"
  #include "oops/util/ConfigHelpers.h"
-@@ -49,6 +48,7 @@
- #include "oops/util/parameters/RequiredParameter.h"
+@@ -50,6 +49,7 @@
  
+ #include "saber/blocks/SaberParametricBlockChain.h"
  #include "saber/oops/ErrorCovarianceParameters.h"
 +#include "oops/util/ECUtilities.h"
  #include "saber/oops/Utilities.h"
  #include "saber/util/HorizontalProfiles.h"
  
-@@ -57,19 +57,19 @@
- // -----------------------------------------------------------------------------
- 
- /// \brief Top-level options taken by the ErrorCovarianceToolbox application.
--template <typename MODEL> class ErrorCovarianceToolboxParameters :
-+class ErrorCovarianceToolboxParameters :
-   public oops::Parameters {
-   OOPS_CONCRETE_PARAMETERS(ErrorCovarianceToolboxParameters, oops::Parameters)
- 
-  public:
-   /// Geometry parameters.
--  oops::RequiredParameter<eckit::LocalConfiguration> geometry{"geometry", this};
-+  oops::RequiredParameter<eckit::LocalConfiguration> geometry{"resolution", this};
- 
-   /// Background parameters.
--  oops::RequiredParameter<eckit::LocalConfiguration> background{"background", this};
-+  oops::RequiredParameter<eckit::LocalConfiguration> background{"Background", this};
- 
-   /// Background error covariance model.
--  oops::RequiredParameter<eckit::LocalConfiguration> backgroundError{"background error", this};
-+  oops::RequiredParameter<eckit::LocalConfiguration> backgroundError{"Covariance", this};
- 
-   /// Geometry parameters.
-   oops::Parameter<bool> parallel{"parallel subwindows", true, this};
-@@ -104,70 +104,33 @@
+@@ -105,19 +105,21 @@
  // -----------------------------------------------------------------------------
  
  template <typename MODEL> class ErrorCovarianceToolbox : public oops::Application {
 -  typedef oops::ModelSpaceCovarianceBase<MODEL>           CovarianceBase_;
 -  typedef oops::CovarianceFactory<MODEL>                  CovarianceFactory_;
--  typedef ModelSpaceCovarianceParametersBase<MODEL>       CovarianceParametersBase_;
 +  typedef oops::ModelSpaceCovariance4DBase<MODEL>         Covariance4DBase_;
 +  typedef oops::Covariance4DFactory<MODEL>                Covariance4DFactory_;
    typedef oops::Geometry<MODEL>                           Geometry_;
@@ -73,25 +48,26 @@
    typedef oops::State<MODEL>                              State_;
    typedef oops::State4D<MODEL>                            State4D_;
    typedef oops::Localization<MODEL>                       Localization_;
--  typedef ErrorCovarianceToolboxParameters<MODEL>         ErrorCovarianceToolboxParameters_;
 +  typedef oops::Variables<MODEL>                          Variables_;
-+  typedef ErrorCovarianceToolboxParameters                ErrorCovarianceToolboxParameters_;
  
   public:
- // -----------------------------------------------------------------------------
 -  explicit ErrorCovarianceToolbox(const eckit::mpi::Comm & comm = eckit::mpi::comm()) :
 -    Application(comm) {
 -    oops::instantiateCovarFactory<MODEL>();
++// -----------------------------------------------------------------------------
 +  ErrorCovarianceToolbox() {
 +    instantiateCovarFactory<MODEL>();
    }
+ 
  // -----------------------------------------------------------------------------
-   virtual ~ErrorCovarianceToolbox() {}
+@@ -126,52 +128,16 @@
+ 
  // -----------------------------------------------------------------------------
+ 
 -  int execute(const eckit::Configuration & fullConfig) const override {
 +  int execute(const eckit::Configuration & fullConfig) const {
      // Deserialize parameters
-     ErrorCovarianceToolboxParameters_ params;
+     ErrorCovarianceToolboxParameters params;
      params.deserialize(fullConfig);
  
 -    // Define number of subwindows
@@ -106,16 +82,16 @@
      // Define space and time communicators
 -    const eckit::mpi::Comm * commSpace = &this->getComm();
 -    const eckit::mpi::Comm * commTime = &oops::mpi::myself();
+-    const size_t ntasks = this->getComm().size();
 -    if (nsubwin > 1) {
 -      // Define sub-windows
--      const size_t ntasks = this->getComm().size();
 -      size_t mysubwin = 0;
 -      size_t nsublocal = nsubwin;
--      if (params.parallel && (ntasks % nsubwin == 0)) {
+-      if (params.parallel.value() && (ntasks%nsubwin == 0)) {
 -        nsublocal = 1;
 -        mysubwin = this->getComm().rank() / (ntasks / nsubwin);
 -        ASSERT(mysubwin < nsubwin);
--      } else if (params.parallel) {
+-      } else if (params.parallel.value()) {
 -        oops::Log::warning() << "Parallel time subwindows specified in yaml "
 -                             << "but number of tasks is not divisible by "
 -                             << "the number of subwindows, ignoring." << std::endl;
@@ -135,10 +111,14 @@
 -    }
 +    const eckit::mpi::Comm * commSpace = &eckit::mpi::comm();
  
-     // Get number of MPI tasks and OpenMP threads
-     size_t ntasks = commSpace->size();
-@@ -186,30 +149,37 @@
-     util::seekAndReplace(fullConfigUpdated, "_OMP_", std::to_string(nthreads));
+-    // Get number of OpenMP threads
++    // Get number of MPI tasks and OpenMP threads
++    size_t ntasks = commSpace->size();
+     size_t nthreads = 1;
+ #ifdef _OPENMP
+     # pragma omp parallel
+@@ -185,17 +151,31 @@
+     setMPI(fullConfigUpdated, ntasks, nthreads);
      params.deserialize(fullConfigUpdated);
  
 +    // Set precision for test channel
@@ -146,7 +126,7 @@
 +                      << std::setprecision(std::numeric_limits<double>::digits10+1);
 +
      // Setup geometry
--    const Geometry_ geom(params.geometry, *commSpace, *commTime);
+-    const Geometry_ geom(params.geometry.value(), *commSpace, *commTime);
 +    const Geometry_ geom(params.geometry);
 +
 +    // Setup model
@@ -166,67 +146,38 @@
      if (params.incrementVars.value() != boost::none) {
        tmpVars = params.incrementVars.value().value();
      }
--    const oops::JediVariables vars = tmpVars;
++    for (auto & var : tmpVars) {
++      var.setLevels(xx[0].state().fieldSet()[var.name()].shape(1));
++    }
+     const oops::JediVariables vars = tmpVars;
  
--    // Setup time
--    util::DateTime time = xx[0].validTime();
--
--    const eckit::LocalConfiguration covarConf(fullConfigUpdated, "background error");
-+    const eckit::LocalConfiguration covarConf(fullConfigUpdated, "Covariance");
- 
-     // Dirac test
+     // Covariance parameters
+@@ -205,8 +185,8 @@
      const auto & diracParams = params.dirac.value();
      if (diracParams != boost::none) {
        // Setup Dirac field
 -      Increment4D_ dxi(geom, vars, xx.times(), *commTime);
 -      dxi.dirac(*diracParams);
-+      Increment4D_ dxi(geom, util::templatedVars<MODEL>(tmpVars), xx.times());
++      Increment4D_ dxi(geom, util::templatedVars<MODEL>(vars), xx.times());
 +      dirac4D(*diracParams, dxi);
        oops::Log::test() << "Input Dirac increment:" << dxi << std::endl;
  
        // Test configuration
-@@ -237,20 +207,31 @@
+@@ -245,8 +225,11 @@
  
-       // Apply B matrix components recursively
-       std::string id;
--      dirac(covarConf, testConf, id, geom, vars, xx, dxi);
-+      dirac(covarConf, testConf, id, geom, util::templatedVars<MODEL>(tmpVars), xx, dxi);
-     }
- 
--    // Background error covariance parameters
--    CovarianceParametersBase_ covarParams;
--    covarParams.deserialize(covarConf);
--    const auto & randomizationSize = covarParams.randomizationSize.value();
--    if ((diracParams == boost::none) || (randomizationSize != boost::none)) {
-+    const auto & randomizationSize = covarConf.getInt("randomization size", 0);
-+    if ((diracParams == boost::none) || (randomizationSize > 0)) {
-       // Background error covariance training
+     // If background error covariance has not been setup yet, do it now
+     if (!diracParams && (randomizationSize == 0)) {
 -      std::unique_ptr<CovarianceBase_> Bmat(CovarianceFactory_::create(
 -                                            geom, vars, covarConf, xx, xx));
 +      std::unique_ptr<Covariance4DBase_> Bmat(Covariance4DFactory_::create(
-+                                         covarConf, geom, util::templatedVars<MODEL>(tmpVars), xx));
++                                              covarConf, geom, util::templatedVars<MODEL>(vars), xx));
 +
 +      // Linearize
-+      eckit::LocalConfiguration linConf;
-+      const std::string covarianceModel(covarConf.getString("covariance"));
-+      if (covarianceModel == "hybrid") {
-+        eckit::LocalConfiguration jbConf;
-+        jbConf.set("Covariance", covarConf);
-+        linConf.set("Jb", jbConf);
-+      } else if (covarianceModel == "ensemble") {
-+        linConf.set("ensemble_covariance", covarConf);
-+      } else {
-+        linConf = covarConf;
-+      }
-+      Bmat->linearize(xx, geom, linConf);
- 
-       // Randomization
--      randomization(params, geom, vars, xx, Bmat, ntasks);
-+      randomization(params, geom, util::templatedVars<MODEL>(tmpVars), xx, Bmat, ntasks);
++      Bmat->linearize(xx, geom, covarConf);
      }
  
      return 0;
-@@ -269,15 +250,15 @@
+@@ -268,15 +251,15 @@
  
      // Create diagnostic field
      Increment4D_ diagPoints(data);
@@ -240,7 +191,7 @@
 -                            geom.functionSpace(),
 -                            data[jj].fieldSet().fieldSet(),
 -                            diagPoints[jj].fieldSet().fieldSet());
-+    for (int jj = data.first(); jj <= data.last(); ++jj) {
++    for (size_t jj = 0; jj < data.times().size(); ++jj) {
 +      util::printDiagValues(oops::mpi::myself(),
 +                            geom.geometry().getComm(),
 +                            geom.geometry().functionSpace(),
@@ -249,190 +200,188 @@
      }
  
      oops::Log::trace() << appname() << "::print_value_at_position done" << std::endl;
-@@ -290,13 +271,13 @@
+@@ -290,13 +273,13 @@
                                const Increment4D_ & data) const {
-   oops::Log::trace() << appname() << "::extract_1d_covariances starting" << std::endl;
+     oops::Log::trace() << appname() << "::extract_1d_covariances starting" << std::endl;
  
--  if (data.size() > 1) {
-+  if (data.last()-data.first()+1 > 1) {
-     throw eckit::NotImplemented("Not implemented for 4D covariances", Here());
+-    if (data.size() > 1) {
++    if (data.times().size() > 1) {
+       throw eckit::NotImplemented("Not implemented for 4D covariances", Here());
+     }
+ 
+     // Create dirac field
+     Increment4D_ diracPoints(data);
+-    diracPoints.dirac(diracConf);
++    dirac4D(diracConf, diracPoints);
+ 
+     // Define maximum length of horizontal profile
+     double maxLength = std::numeric_limits<double>::infinity();
+@@ -305,7 +288,7 @@
+       maxLength = profileConf.getDouble("maximum distance");
+     } else {
+       // If no maximum length input is given, try to compute a default value from the grid
+-      const auto & fspace = geom.functionSpace();
++      const auto & fspace = geom.geometry().functionSpace();
+       if (fspace.type() == "StructuredColumns") {
+         const atlas::functionspace::StructuredColumns fs(fspace);
+         if (fs.grid().name().compare(0, 1, "F") == 0) {
+@@ -332,19 +315,19 @@
+ 
+     // Get values as a function of separation distance
+     auto[distances, covariances, lons, lats, levs, fieldIndexes] =
+-        util::sortBySeparationDistance(geom.getComm(),
+-                                       geom.functionSpace(),
+-                                       data[0].fieldSet().fieldSet(),
+-                                       diracPoints[0].fieldSet().fieldSet(),
++        util::sortBySeparationDistance(geom.geometry().getComm(),
++                                       geom.geometry().functionSpace(),
++                                       data[0].increment().fieldSet(),
++                                       diracPoints[0].increment().fieldSet(),
+                                        maxLength,
+                                        removeDuplicates);
+ 
+     // Write to file or to test Log
+-    const auto & names = data[0].fieldSet().fieldSet().field_names();
++    const auto & names = data[0].increment().fieldSet().field_names();
+     if (profileConf.has("output filepath")) {
+       // Write to file
+       const auto outputPath = profileConf.getString("output filepath");
+-      util::write_1d_covariances(geom.getComm(),
++      util::write_1d_covariances(geom.geometry().getComm(),
+                                  distances,
+                                  covariances,
+                                  lons,
+@@ -365,11 +348,11 @@
+       const std::vector<double> subCovs(covariances[i].begin(), covariances[i].begin() + numValues);
+       oops::Log::test() << "Separation distance: " << subDist << std::endl;
+       oops::Log::test() << "Covariance: " << subCovs << std::endl;
+-    }
+-
+-    oops::Log::trace() << appname() << "::extract_1d_covariances done" << std::endl;
    }
  
-   // Create dirac field
-   Increment4D_ diracPoints(data);
--  diracPoints.dirac(diracConf);
-+  dirac4D(diracConf, diracPoints);
++  oops::Log::trace() << appname() << "::extract_1d_covariances done" << std::endl;
++}
++
+ // -----------------------------------------------------------------------------
  
-   // Define maximum length of horizontal profile
-   double maxLength = std::numeric_limits<double>::infinity();
-@@ -305,7 +286,7 @@
-     maxLength = profileConf.getDouble("maximum distance");
-   } else {
-     // If no maximum length input is given, try to compute a default value from the grid
--    const auto & fspace = geom.functionSpace();
-+    const auto & fspace = geom.geometry().functionSpace();
-     if (fspace.type() == "StructuredColumns") {
-       const atlas::functionspace::StructuredColumns fs(fspace);
-       if (fs.grid().name().compare(0, 1, "F") == 0) {
-@@ -332,19 +313,19 @@
+   void dirac(const eckit::LocalConfiguration & covarConf,
+@@ -382,7 +365,7 @@
+     oops::Log::trace() << appname() << "::dirac starting" << std::endl;
  
-   // Get values as a function of separation distance
-   auto[distances, covariances, lons, lats, levs, fieldIndexes] =
--      util::sortBySeparationDistance(geom.getComm(),
--                                     geom.functionSpace(),
--                                     data[0].fieldSet().fieldSet(),
--                                     diracPoints[0].fieldSet().fieldSet(),
-+      util::sortBySeparationDistance(geom.geometry().getComm(),
-+                                     geom.geometry().functionSpace(),
-+                                     data[0].increment().fieldSet(),
-+                                     diracPoints[0].increment().fieldSet(),
-                                      maxLength,
-                                      removeDuplicates);
+     // Get covariance model
+-    const std::string covarianceModel(covarConf.getString("covariance model"));
++    const std::string covarianceModel(covarConf.getString("covariance"));
  
-   // Write to file or to test Log
--  const auto & names = data[0].fieldSet().fieldSet().field_names();
-+  const auto & names = data[0].increment().fieldSet().field_names();
-   if (profileConf.has("output filepath")) {
-     // Write to file
-     const auto outputPath = profileConf.getString("output filepath");
--    util::write_1d_covariances(geom.getComm(),
-+    util::write_1d_covariances(geom.geometry().getComm(),
-                                distances,
-                                covariances,
-                                lons,
-@@ -374,15 +355,29 @@
-              const eckit::LocalConfiguration & testConf,
-              std::string & id,
-              const Geometry_ & geom,
--             const oops::JediVariables & vars,
-+             const Variables_ & vars,
-              const State4D_ & xx,
-              const Increment4D_ & dxi) const {
-     // Define output increment
+     // Update ID
+     std::string updId = id;
+@@ -402,8 +385,11 @@
      Increment4D_ dxo(dxi, false);
  
      // Covariance
 -    std::unique_ptr<CovarianceBase_> Bmat(CovarianceFactory_::create(
 -                                          geom, vars, covarConf, xx, xx));
 +    std::unique_ptr<Covariance4DBase_> Bmat(Covariance4DFactory_::create(
-+                                            covarConf, geom, vars, xx));
++                                            covarConf, geom, util::templatedVars<MODEL>(vars), xx));
 +
 +    // Linearize
-+    eckit::LocalConfiguration linConf;
-+    const std::string covarianceModel = covarConf.getString("covariance");
-+    if (covarianceModel == "hybrid") {
-+      eckit::LocalConfiguration jbConf;
-+      jbConf.set("Covariance", covarConf);
-+      linConf.set("Jb", jbConf);
-+    } else if (covarianceModel == "ensemble") {
-+      linConf.set("ensemble_covariance", covarConf);
-+    } else {
-+      linConf = covarConf;
-+    }
-+    Bmat->linearize(xx, geom, linConf);
++    Bmat->linearize(xx, geom, covarConf);
  
      // Multiply
      Bmat->multiply(dxi, dxo);
-@@ -428,7 +423,6 @@
-     oops::Log::test() << "Covariance(" << id << ") * Increment:" << dxo << std::endl;
+@@ -492,10 +478,18 @@
+       Increment4D_ dxo(dxi);
  
-     // Look for hybrid or ensemble covariance models
--    const std::string covarianceModel(covarConf.getString("covariance model"));
-     bool runComponentsRecursively =
-       covarConf.has("run components recursively") ?
-       covarConf.getBool("run components recursively") : false;
-@@ -439,15 +433,12 @@
- 
-     if (runComponentsRecursively) {
-       if (covarianceModel == "hybrid") {
--        std::vector<eckit::LocalConfiguration> confs;
--        covarConf.get("components", confs);
--        size_t componentIndex(1);
--        for (const auto & conf : confs) {
--          std::string idC(id + std::to_string(componentIndex));
--          const eckit::LocalConfiguration componentConfig(conf, "covariance");
--          dirac(componentConfig, testConf, idC, geom, vars, xx, dxi);
--          ++componentIndex;
--        }
-+        eckit::LocalConfiguration staticConfig(covarConf, "static_covariance");
-+        std::string staticID = "hybrid1";
-+        dirac(staticConfig, testConf, staticID, geom, vars, xx, dxi);
-+        eckit::LocalConfiguration ensembleConfig(covarConf, "ensemble_covariance");
-+        std::string ensembleID = "hybrid2";
-+        dirac(ensembleConfig, testConf, ensembleID, geom, vars, xx, dxi);
-       }
-     }
-     if (covarianceModel == "SABER") {
-@@ -467,7 +458,7 @@
-           for (const auto & conf : confs) {
-             std::string idC(id + std::to_string(componentIndex));
-             eckit::LocalConfiguration componentConfig(conf, "covariance");
--            componentConfig.set("covariance model", "SABER");
-+            componentConfig.set("covariance", "SABER");
-             if (covarConf.has("adjoint test")) {
-               componentConfig.set("adjoint test", covarConf.getBool("adjoint test"));
-             }
-@@ -495,7 +486,15 @@
-       Localization_ Lmat(geom, vars, locConfig);
+       // Setup localization
+-      Localization_ Lmat(geom, vars, locConfig);
++      Localization_ Lmat(geom, util::templatedVars<MODEL>(vars), locConfig);
  
        // Apply localization
 -      Lmat.multiply(dxo);
-+      Increment_ dxTmp(dxo[0]);
++      Increment_ dxoSum(dxo[0]);
 +      for (size_t jsub = 1; jsub < dxo.times().size(); ++jsub) {
-+        dxTmp.axpy(1.0, dxo[jsub], false);
++        dxoSum.axpy(1.0, dxo[jsub], false);
 +      }
-+      Lmat.multiply(dxTmp);
++      Lmat.multiply(dxoSum);
 +      for (size_t jsub = 0; jsub < dxo.times().size(); ++jsub) {
 +        dxo[jsub].zero();
-+        dxo[jsub].axpy(1.0, dxTmp, false);
++        dxo[jsub].axpy(1.0, dxoSum, false);
 +      }
  
-       // Update ID
-       std::string idL(id);
-@@ -526,9 +525,9 @@
- // -----------------------------------------------------------------------------
-   void randomization(const ErrorCovarianceToolboxParameters_ & params,
-                      const Geometry_ & geom,
--                     const oops::JediVariables & vars,
-+                     const Variables_ & vars,
-                      const State4D_ & xx,
--                     const std::unique_ptr<CovarianceBase_> & Bmat,
-+                     const std::unique_ptr<Covariance4DBase_> & Bmat,
-                      const size_t & ntasks) const {
-     if (Bmat->randomizationSize() > 0) {
-       oops::Log::info() << "Info     : " << std::endl;
-@@ -536,9 +535,9 @@
-       oops::Log::info() << "Info     : -----------------------" << std::endl;
+       // Copy configuration
+       eckit::LocalConfiguration outputLConf(testConf.getSubConfiguration("output dirac"));
+@@ -540,7 +534,7 @@
+         for (const auto & conf : confs) {
+           // Prepare sub-covariance configuration
+           eckit::LocalConfiguration componentConfig(conf, "covariance");
+-          componentConfig.set("covariance model", "SABER");
++          componentConfig.set("covariance", "SABER");
  
-       // Create increments
--      Increment4D_ dx(geom, vars, xx.times(), xx.commTime());
--      Increment4D_ dxsq(geom, vars, xx.times(), xx.commTime());
--      Increment4D_ variance(geom, vars, xx.times(), xx.commTime());
-+      Increment4D_ dx(geom, vars, xx.times());
-+      Increment4D_ dxsq(geom, vars, xx.times());
-+      Increment4D_ variance(geom, vars, xx.times());
+           // Merge configuration with full configuration (order of arguments matters!)
+           componentConfig = util::mergeConfigs(componentConfig, paramsBase.toConfiguration());
+@@ -591,6 +585,11 @@
+         // Apply localization
+         Lmat.multiply(fset4dDxo);
  
-       // Initialize variance
-       variance.zero();
-@@ -573,7 +572,9 @@
++        // Reset output (TODO: necessary?)
++        for (int jsub = 0; jsub < dxo.times().size(); ++jsub) {
++          dxo[jsub].increment().fromFieldSet(fset4dDxo[jsub].fieldSet());
++        }
++
+         // Copy configuration
+         eckit::LocalConfiguration outputLConf(testConf.getSubConfiguration("output dirac"));
  
-             // Add background state to perturbation
-             State4D_ xp(xx);
--            xp += dx;
-+            for (int jsub = dx.first(); jsub <= dx.last(); ++jsub) {
-+              xp[jsub-dx.first()] += dx[jsub];
-+            }
+@@ -652,6 +651,11 @@
+           // Apply localization
+           Lmat.multiply(fset4dDxo);
  
-             // Write state
-             xp.write(outputStatesUpdated);
-@@ -584,7 +585,9 @@
++          // Reset output (TODO: necessary?)
++          for (int jsub = 0; jsub < dxo.times().size(); ++jsub) {
++            dxo[jsub].increment().fromFieldSet(fset4dDxo[jsub].fieldSet());
++          }
++
+           // Copy configuration
+           eckit::LocalConfiguration outputLConf(testConf.getSubConfiguration("output dirac"));
  
-         // Square perturbation
-         dxsq = dx;
--        dxsq.schur_product_with(dx);
-+        for (int jsub = dx.first(); jsub <= dx.last(); ++jsub) {
-+          dxsq[jsub].schur_product_with(dx[jsub]);
+@@ -694,13 +698,14 @@
+ 
+     // Build covariance
+     oops::Log::info() << "Info     : Build covariance" << std::endl;
+-    std::unique_ptr<CovarianceBase_> Bmat(CovarianceFactory_::create(
+-                                            geom, vars, covarConf, xx, xx));
++    std::unique_ptr<Covariance4DBase_> Bmat(Covariance4DFactory_::create(
++                                            covarConf, geom, util::templatedVars<MODEL>(vars), xx));
++    Bmat->linearize(xx, geom, covarConf);
+ 
+     // Create increments
+-    Increment4D_ dx(geom, vars, xx.times(), xx.commTime());
+-    Increment4D_ dxsq(geom, vars, xx.times(), xx.commTime());
+-    Increment4D_ variance(geom, vars, xx.times(), xx.commTime());
++    Increment4D_ dx(geom, util::templatedVars<MODEL>(vars), xx.times());
++    Increment4D_ dxsq(geom, util::templatedVars<MODEL>(vars), xx.times());
++    Increment4D_ variance(geom, util::templatedVars<MODEL>(vars), xx.times());
+ 
+     // Initialize variance
+     variance.zero();
+@@ -738,7 +743,9 @@
+ 
+         // Add background state to perturbation
+         State4D_ xp(xx);
+-        xp += dx;
++        for (int jsub = 0; jsub < dx.times().size(); ++jsub) {
++          xp[jsub-dx.first()] += dx[jsub];
 +        }
  
-         // Update variance
-         variance += dxsq;
+         // Write state
+         oops::Log::test() << "Write state: " << xp;
+@@ -747,7 +754,9 @@
+ 
+       // Square perturbation
+       dxsq = dx;
+-      dxsq.schur_product_with(dx);
++      for (int jsub = 0; jsub < dx.times().size(); ++jsub) {
++        dxsq[jsub].schur_product_with(dx[jsub]);
++      }
+ 
+       // Update variance
+       variance += dxsq;

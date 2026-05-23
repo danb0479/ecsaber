@@ -21,7 +21,9 @@
 #include "oops/util/ConfigFunctions.h"
 #include "oops/util/Logger.h"
 #include "oops/util/missingValues.h"
-#include "oops/util/RandomField.h"
+
+#include "saber/oops/Utilities.h"
+#include "saber/util/Randomization.h"
 
 #define ERR(e) {throw eckit::Exception(nc_strerror(e), Here());}
 
@@ -34,29 +36,27 @@ static SaberCentralBlockMaker<FastLAM> makerFastLAM_("FastLAM");
 
 // -----------------------------------------------------------------------------
 
-FastLAM::FastLAM(const oops::GeometryData & gdata,
-                 const oops::JediVariables & activeVars,
+FastLAM::FastLAM(const oops::GeometryData & geometryData,
+                 const oops::JediVariables & centralVars,
                  const eckit::Configuration & covarConf,
                  const Parameters_ & params,
                  const oops::FieldSet3D & xb,
                  const oops::FieldSet3D & fg) :
-    SaberCentralBlockBase(params, xb.validTime()),
-    gdata_(gdata),
-    comm_(gdata_.comm()),
-    activeVars_(activeVars),
+    SaberCentralBlockBase(params, xb.validTime(), geometryData, centralVars),
+    comm_(geometryData.comm()),
     params_(params.calibration.value() != boost::none ? *params.calibration.value()
       : *params.read.value()),
     fieldsMetaData_(params.fieldsMetaData.value())
 {
   oops::Log::trace() << classname() << "::FastLAM starting" << std::endl;
   // Check function space type
-  ASSERT(gdata_.functionSpace().type() == "StructuredColumns");
+  ASSERT(geometryData.functionSpace().type() == "StructuredColumns");
 
   // Ghost points
-  const auto ghostView = atlas::array::make_view<int, 1>(gdata_.functionSpace().ghost());
+  const auto ghostView = atlas::array::make_view<int, 1>(geometryData.functionSpace().ghost());
 
   // Index fields
-  const atlas::functionspace::StructuredColumns fs(gdata_.functionSpace());
+  const atlas::functionspace::StructuredColumns fs(geometryData.functionSpace());
   const auto indexX0View = atlas::array::make_indexview<int, 1>(fs.index_i());
   const auto indexY0View = atlas::array::make_indexview<int, 1>(fs.index_j());
 
@@ -76,7 +76,7 @@ FastLAM::FastLAM(const oops::GeometryData & gdata,
 
   // Define 2d active variables
   active2dVars_ = oops::JediVariables();
-  for (const auto & var : activeVars_) {
+  for (const auto & var : centralVars) {
     if (var.getLevels() == 1) {
       active2dVars_.push_back(var);
     }
@@ -85,7 +85,7 @@ FastLAM::FastLAM(const oops::GeometryData & gdata,
   // Create groups
   if (params_.groups.value() == boost::none) {
     // No group specified, each variable is its own group
-    for (const auto & var : activeVars_) {
+    for (const auto & var : centralVars) {
       // Define group properties
       Group group;
       // TODO(AS): I think name_, nz0_ can be removed if variables_ are oops::JediVariables
@@ -108,10 +108,10 @@ FastLAM::FastLAM(const oops::GeometryData & gdata,
         if (!active2dVars_.has(var)) {
           if (group.nz0_ == 1) {
             // Assign number of levels
-            group.nz0_ = static_cast<size_t>(activeVars_[var].getLevels());
+            group.nz0_ = static_cast<size_t>(centralVars[var].getLevels());
           } else {
             // Check number of levels
-            ASSERT(static_cast<int>(group.nz0_) == activeVars_[var].getLevels());
+            ASSERT(static_cast<int>(group.nz0_) == centralVars[var].getLevels());
           }
         }
       }
@@ -121,6 +121,59 @@ FastLAM::FastLAM(const oops::GeometryData & gdata,
       // Add group
       groups_.push_back(group);
     }
+  }
+
+  if (params_.strategy.value() == "duplicated and weighted") {
+    // Allocation
+    const size_t nv = centralVars.size();
+    Eigen::MatrixXd locWgt = Eigen::MatrixXd::Zero(nv, nv);
+    locWgtSqrt_.resize(nv, nv);
+
+    // Set default weights
+    for (size_t jg = 0; jg < groups_.size(); ++jg) {
+      for (const auto & var1 : groups_[jg].variables_) {
+        // Get variable 1 index
+        const size_t jv1 = centralVars.find(var1);
+
+        for (const auto & var2 : groups_[jg].variables_) {
+          // Get variable 2 index
+          const size_t jv2 = centralVars.find(var2);
+
+          if (jv1 == jv2) {
+            // Unit diagonal
+            locWgt(jv2, jv1) = 1.0;
+          } else {
+            // Default off-diagonal weight
+            locWgt(jv2, jv1) = params_.defaultWeight.value();
+          }
+        }
+      }
+    }
+
+    // Set specific weights
+    for (const auto & specWeight : params_.specWeights.value()) {
+      // Get variables pair and weight
+      const std::vector<std::string> variablesPair = specWeight.variablesPair.value();
+      ASSERT(variablesPair.size() == 2);
+      const double weight = specWeight.weight.value();
+
+      // Get variables pair indices
+      const size_t jv1 = centralVars.find(variablesPair[0]);
+      const size_t jv2 = centralVars.find(variablesPair[1]);
+
+      // Check that variables are different
+      ASSERT(jv1 != jv2);
+
+      // Check that variables are in the same group
+      ASSERT(getGroupIndex(variablesPair[0]) == getGroupIndex(variablesPair[1]));
+
+      // Set weight symmetrically
+      locWgt(jv2, jv1) = weight;
+      locWgt(jv1, jv2) = weight;
+    }
+
+    // Cholesky decomposition
+    locWgtSqrt_ = locWgt.llt().matrixL();
   }
 
   oops::Log::trace() << classname() << "::FastLAM done" << std::endl;
@@ -135,105 +188,25 @@ FastLAM::~FastLAM() {
 
 // -----------------------------------------------------------------------------
 
-void FastLAM::randomize(oops::FieldSet3D & fset) const {
-  oops::Log::trace() << classname() << "::randomize starting" << std::endl;
+void FastLAM::randomCtlVec(atlas::Field & cv,
+                           const size_t & offset) const {
+  oops::Log::trace() << classname() << "::randomCtlVec starting" << std::endl;
 
-  // Create control vector
-  atlas::Field cv("genericCtlVec", atlas::array::make_datatype<double>(),
-    atlas::array::make_shape(ctlVecSize()));
+  // Create local control vector
+  atlas::Field cvTmp("genericCtlVec", atlas::array::make_datatype<double>(),
+    atlas::array::make_shape(ctlVecSize_));
 
-  // Sizes, sendcounts and displs
-  std::vector<int> sendcounts(comm_.size());
-  comm_.allGather(static_cast<int>(ctlVecSize()), sendcounts.begin(), sendcounts.end());
-  size_t ctlVecSizeGlb = 0;
-  for (const auto ctlVecSize : sendcounts) {
-    ctlVecSizeGlb += ctlVecSize;
-  }
-  std::vector<int> displs(comm_.size());
-  displs[0] = 0;
-  for (size_t jt = 0; jt < comm_.size()-1; ++jt) {
-    displs[jt+1] = displs[jt]+sendcounts[jt];
-  }
+  // Random local control vector
+  util::randomCtlVec(comm_, glbIndex_, cvTmp);
 
-  // Generate global random vector
-  std::vector<double> rand_vec_glb;
-  if (comm_.rank() == 0) {
-    util::NormalDistributionField dist(ctlVecSizeGlb, 0.0, 1.0);
-    rand_vec_glb.resize(ctlVecSizeGlb);
-    for (size_t jcv = 0; jcv < ctlVecSizeGlb; ++jcv) {
-      rand_vec_glb[jcv] = dist[jcv];
-    }
-  }
-
-  // Scatter random vector
-  std::vector<double> rand_vec(ctlVecSize());
-  comm_.scatterv(rand_vec_glb.begin(), rand_vec_glb.end(), sendcounts, displs,
-    rand_vec.begin(), rand_vec.end(), 0);
-
-  // Fill control vector
+  // Fill control vector values
+  const auto cvTmpView = atlas::array::make_view<double, 1>(cvTmp);
   auto cvView = atlas::array::make_view<double, 1>(cv);
-  for (size_t jcv = 0; jcv < ctlVecSize(); ++jcv) {
-    cvView(jcv) = rand_vec[jcv];
+  for (size_t jcv = 0; jcv < ctlVecSize_; ++jcv) {
+    cvView(jcv+offset) = cvTmpView(jcv);
   }
 
-  // Square-root multiplication
-  const size_t index = 0;
-  multiplySqrt(cv, fset, index);
-
-  oops::Log::trace() << classname() << "::randomize done" << std::endl;
-}
-
-// -----------------------------------------------------------------------------
-
-void FastLAM::multiply(oops::FieldSet3D & fset) const {
-  oops::Log::trace() << classname() << "::multiply starting" << std::endl;
-
-  // Create control vector
-  atlas::Field cv("genericCtlVec", atlas::array::make_datatype<double>(),
-    atlas::array::make_shape(ctlVecSize()));
-  const size_t index = 0;
-
-  // Square-root multiplication, adjoint
-  multiplySqrtAD(fset, cv, index);
-
-  // Square-root multiplication
-  multiplySqrt(cv, fset, index);
-
-  oops::Log::trace() << classname() << "::multiply done" << std::endl;
-}
-
-// -----------------------------------------------------------------------------
-
-size_t FastLAM::ctlVecSize() const {
-  oops::Log::trace() << classname() << "::ctlVecSize starting" << std::endl;
-
-  // Loop over bins
-  size_t ctlVecSize = 0;
-  for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
-    // Loop over groups
-    for (size_t jg = 0; jg < groups_.size(); ++jg) {
-      if (params_.strategy.value() == "univariate") {
-        // Univariate strategy
-        ctlVecSize += data_[jg][jBin]->ctlVecSize()*groups_[jg].variables_.size();
-      } else if (params_.strategy.value() == "duplicated") {
-        // Duplicated strategy
-        ctlVecSize += data_[jg][jBin]->ctlVecSize();
-      } else if (params_.strategy.value() == "crossed") {
-        // Crossed strategy
-        if (jg == 0) {
-          ctlVecSize += data_[jg][jBin]->ctlVecSize();
-        } else {
-          ASSERT(data_[jg][jBin]->ctlVecSize() == data_[0][jBin]->ctlVecSize());
-        }
-      } else {
-        // Wrong multivariate strategy
-        throw eckit::UserError("wrong multivariate strategy: " + params_.strategy.value(), Here());
-      }
-    }
-  }
-
-  oops::Log::trace() << classname() << "::ctlVecSize done" << std::endl;
-  return ctlVecSize;
+  oops::Log::trace() << classname() << "::randomCtlVec done" << std::endl;
 }
 
 // -----------------------------------------------------------------------------
@@ -244,7 +217,7 @@ void FastLAM::multiplySqrt(const atlas::Field & cv,
   oops::Log::trace() << classname() << "::multiplySqrt starting" << std::endl;
 
   // Ghost points
-  const auto ghostView = atlas::array::make_view<int, 1>(gdata_.functionSpace().ghost());
+  const auto ghostView = atlas::array::make_view<int, 1>(geometryData().functionSpace().ghost());
 
   // Save input FieldSet
   oops::FieldSet3D fsetIn(fset);
@@ -264,15 +237,12 @@ void FastLAM::multiplySqrt(const atlas::Field & cv,
         // Loop over variables
         for (const auto & var : groups_[jg].variables_) {
           // Variable properties
-          const size_t varNz0 = activeVars_[var].getLevels();
+          const size_t varNz0 = centralVars()[var].getLevels();
           const size_t z0Offset = getZ0Offset(var);
 
           // Layer multiplication
           atlas::Field binField = fsetBin[var];
           data_[jg][jBin]->multiplySqrt(cv, binField, index);
-
-          // Update control vector index
-          index += data_[jg][jBin]->ctlVecSize();
 
           // Apply weight square-root and normalization
           auto binView = atlas::array::make_view<double, 2>(binField);
@@ -288,21 +258,21 @@ void FastLAM::multiplySqrt(const atlas::Field & cv,
               }
             }
           }
+
+          // Update control vector index
+          index += data_[jg][jBin]->ctlVecSize();
         }
       }
     } else if (params_.strategy.value() == "duplicated") {
       // Duplicated strategy
       for (size_t jg = 0; jg < groups_.size(); ++jg) {
         // Create group field
-        atlas::Field grpField = gdata_.functionSpace().createField<double>(
+        atlas::Field grpField = geometryData().functionSpace().createField<double>(
           atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
         auto grpView = atlas::array::make_view<double, 2>(grpField);
 
         // Layer multiplication
         data_[jg][jBin]->multiplySqrt(cv, grpField, index);
-
-        // Update control vector index
-        index += data_[jg][jBin]->ctlVecSize();
 
         // Apply weight square-root and normalization
         const atlas::Field wgtSqrtField = (*weight_[jBin])[groups_[jg].name_];
@@ -320,7 +290,7 @@ void FastLAM::multiplySqrt(const atlas::Field & cv,
         // Copy result on all variables of the group
         for (const auto & var : groups_[jg].variables_) {
           // Variable properties
-          const size_t varNz0 = activeVars_[var].getLevels();
+          const size_t varNz0 = centralVars()[var].getLevels();
           const size_t z0Offset = getZ0Offset(var);
 
           // Copy group field
@@ -334,11 +304,70 @@ void FastLAM::multiplySqrt(const atlas::Field & cv,
             }
           }
         }
+
+        // Update control vector index
+        index += data_[jg][jBin]->ctlVecSize();
       }
-    } else if (params_.strategy.value() == "crossed") {
+    } else if (params_.strategy.value() == "duplicated and weighted") {
+      // Duplicated and weighted strategy
+      fsetBin.zero();
       for (size_t jg = 0; jg < groups_.size(); ++jg) {
         // Create group field
-        atlas::Field grpField = gdata_.functionSpace().createField<double>(
+        atlas::Field grpField = geometryData().functionSpace().createField<double>(
+          atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
+        auto grpView = atlas::array::make_view<double, 2>(grpField);
+
+        for (const auto & var1 : groups_[jg].variables_) {
+          // Get variable 1 index
+          const size_t jv1 = centralVars().find(var1);
+
+          // Variable properties
+          const size_t varNz0 = centralVars()[var1].getLevels();
+          const size_t z0Offset = getZ0Offset(var1);
+
+          // Layer multiplication
+          data_[jg][jBin]->multiplySqrt(cv, grpField, index);
+
+          // Apply weight square-root and normalization
+          const atlas::Field wgtSqrtField = (*weight_[jBin])[groups_[jg].name_];
+          const auto wgtSqrtView = atlas::array::make_view<double, 2>(wgtSqrtField);
+          const atlas::Field normField = (*normalization_[jBin])[groups_[jg].name_];
+          const auto normView = atlas::array::make_view<double, 2>(normField);
+          for (size_t jnode0 = 0; jnode0 < nodes0_; ++jnode0) {
+            if (ghostView(jnode0) == 0) {
+              for (size_t jz0 = 0; jz0 < groups_[jg].nz0_; ++jz0) {
+                grpView(jnode0, jz0) *= wgtSqrtView(jnode0, jz0)*normView(jnode0, jz0);
+              }
+            }
+          }
+
+          // Apply weighted result on all variables of the group
+          for (const auto & var2 : groups_[jg].variables_) {
+            // Get variable 2 index
+            const size_t jv2 = centralVars().find(var2);
+            if (jv2 >= jv1) {
+              // Copy group field
+              atlas::Field binField = fsetBin[var2];
+              auto binView = atlas::array::make_view<double, 2>(binField);
+              for (size_t jnode0 = 0; jnode0 < nodes0_; ++jnode0) {
+                if (ghostView(jnode0) == 0) {
+                  for (size_t jz0 = 0; jz0 < varNz0; ++jz0) {
+                    binView(jnode0, jz0) += locWgtSqrt_(jv2, jv1)*grpView(jnode0, z0Offset+jz0);
+                  }
+                }
+              }
+            }
+          }
+
+          // Update control vector index
+          index += data_[jg][jBin]->ctlVecSize();
+        }
+      }
+    } else if (params_.strategy.value() == "crossed") {
+      // Crossed strategy
+      for (size_t jg = 0; jg < groups_.size(); ++jg) {
+        // Create group field
+        atlas::Field grpField = geometryData().functionSpace().createField<double>(
           atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
         auto grpView = atlas::array::make_view<double, 2>(grpField);
 
@@ -361,7 +390,7 @@ void FastLAM::multiplySqrt(const atlas::Field & cv,
         // Copy result on all variables of the group
         for (const auto & var : groups_[jg].variables_) {
           // Variable properties
-          const size_t varNz0 = activeVars_[var].getLevels();
+          const size_t varNz0 = centralVars()[var].getLevels();
           const size_t z0Offset = getZ0Offset(var);
 
           // Copy group field
@@ -399,7 +428,7 @@ void FastLAM::multiplySqrtAD(const oops::FieldSet3D & fset,
   oops::Log::trace() << classname() << "::multiplySqrtAD starting" << std::endl;
 
   // Ghost points
-  const auto ghostView = atlas::array::make_view<int, 1>(gdata_.functionSpace().ghost());
+  const auto ghostView = atlas::array::make_view<int, 1>(geometryData().functionSpace().ghost());
 
   // Save input FieldSet
   oops::FieldSet3D fsetIn(fset);
@@ -424,7 +453,7 @@ void FastLAM::multiplySqrtAD(const oops::FieldSet3D & fset,
         // Loop over variables
         for (const auto & var : groups_[jg].variables_) {
           // Variable properties
-          const size_t varNz0 = activeVars_[var].getLevels();
+          const size_t varNz0 = centralVars()[var].getLevels();
           const size_t z0Offset = getZ0Offset(var);
 
           // Apply weight square-root and normalization
@@ -454,7 +483,7 @@ void FastLAM::multiplySqrtAD(const oops::FieldSet3D & fset,
       // Duplicated strategy
       for (size_t jg = 0; jg < groups_.size(); ++jg) {
         // Create group field
-        atlas::Field grpField = gdata_.functionSpace().createField<double>(
+        atlas::Field grpField = geometryData().functionSpace().createField<double>(
           atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
         auto grpView = atlas::array::make_view<double, 2>(grpField);
         grpView.assign(0.0);
@@ -462,7 +491,7 @@ void FastLAM::multiplySqrtAD(const oops::FieldSet3D & fset,
         // Sum all variables of the group
         for (const auto & var : groups_[jg].variables_) {
           // Variable properties
-          const size_t varNz0 = activeVars_[var].getLevels();
+          const size_t varNz0 = centralVars()[var].getLevels();
           const size_t z0Offset = getZ0Offset(var);
 
           // Add variable field
@@ -496,6 +525,61 @@ void FastLAM::multiplySqrtAD(const oops::FieldSet3D & fset,
         // Update control vector index
         index += data_[jg][jBin]->ctlVecSize();
       }
+    } else if (params_.strategy.value() == "duplicated and weighted") {
+      // Duplicated and weighted strategy
+      for (size_t jg = 0; jg < groups_.size(); ++jg) {
+        // Create group field
+        atlas::Field grpField = geometryData().functionSpace().createField<double>(
+          atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
+        auto grpView = atlas::array::make_view<double, 2>(grpField);
+
+        for (const auto & var1 : groups_[jg].variables_) {
+          // Get variable 1 index
+          const size_t jv1 = centralVars().find(var1);
+
+          // Variable properties
+          const size_t varNz0 = centralVars()[var1].getLevels();
+          const size_t z0Offset = getZ0Offset(var1);
+
+          // Apply weighted result on all variables of the group
+          grpView.assign(0.0);
+          for (const auto & var2 : groups_[jg].variables_) {
+            // Get variable 2 index
+            const size_t jv2 = centralVars().find(var2);
+            if (jv2 >= jv1) {
+              // Copy group field
+              atlas::Field binField = fsetBin[var2];
+              auto binView = atlas::array::make_view<double, 2>(binField);
+              for (size_t jnode0 = 0; jnode0 < nodes0_; ++jnode0) {
+                if (ghostView(jnode0) == 0) {
+                  for (size_t jz0 = 0; jz0 < varNz0; ++jz0) {
+                    grpView(jnode0, z0Offset+jz0) += locWgtSqrt_(jv2, jv1)*binView(jnode0, jz0);
+                  }
+                }
+              }
+            }
+          }
+
+          // Apply weight square-root and normalization
+          const atlas::Field wgtSqrtField = (*weight_[jBin])[groups_[jg].name_];
+          const auto wgtSqrtView = atlas::array::make_view<double, 2>(wgtSqrtField);
+          const atlas::Field normField = (*normalization_[jBin])[groups_[jg].name_];
+          const auto normView = atlas::array::make_view<double, 2>(normField);
+          for (size_t jnode0 = 0; jnode0 < nodes0_; ++jnode0) {
+            if (ghostView(jnode0) == 0) {
+              for (size_t jz0 = 0; jz0 < groups_[jg].nz0_; ++jz0) {
+                grpView(jnode0, jz0) *= wgtSqrtView(jnode0, jz0)*normView(jnode0, jz0);
+              }
+            }
+          }
+
+          // Layer multiplication
+          data_[jg][jBin]->multiplySqrtTrans(grpField, cv, index);
+
+          // Update control vector index
+          index += data_[jg][jBin]->ctlVecSize();
+        }
+      }
     } else if (params_.strategy.value() == "crossed") {
       // Crossed strategy
       for (size_t jg = 0; jg < groups_.size(); ++jg) {
@@ -506,7 +590,7 @@ void FastLAM::multiplySqrtAD(const oops::FieldSet3D & fset,
         ASSERT(data_[jg][jBin]->ctlVecSize() == data_[0][jBin]->ctlVecSize());
 
         // Create group field
-        atlas::Field grpField = gdata_.functionSpace().createField<double>(
+        atlas::Field grpField = geometryData().functionSpace().createField<double>(
           atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
         auto grpView = atlas::array::make_view<double, 2>(grpField);
         grpView.assign(0.0);
@@ -514,7 +598,7 @@ void FastLAM::multiplySqrtAD(const oops::FieldSet3D & fset,
         // Sum all variables of the group
         for (const auto & var : groups_[jg].variables_) {
           // Variable properties
-          const size_t varNz0 = activeVars_[var].getLevels();
+          const size_t varNz0 = centralVars()[var].getLevels();
           const size_t z0Offset = getZ0Offset(var);
 
           // Add variable field
@@ -663,7 +747,7 @@ void FastLAM::setReadFields(const std::vector<oops::FieldSet3D> & fsetVec) {
     for (size_t jg = 0; jg < groups_.size(); ++jg) {
       // Create layers
       for (size_t jBin = 0; jBin < nLayers; ++jBin) {
-        data_[jg].emplace_back(LayerFactory::create(params_, fieldsMetaData_, gdata_,
+        data_[jg].emplace_back(LayerFactory::create(params_, fieldsMetaData_, geometryData(),
           groups_[jg].name_, groups_[jg].variables_, nx0_, ny0_, groups_[jg].nz0_));
       }
     }
@@ -676,7 +760,7 @@ void FastLAM::setReadFields(const std::vector<oops::FieldSet3D> & fsetVec) {
           weight_[jBin].reset(new oops::FieldSet3D(validTime_, comm_));
           for (size_t jg = 0; jg < groups_.size(); ++jg) {
             // Copy field
-            atlas::Field field = gdata_.functionSpace().createField<double>(
+            atlas::Field field = geometryData().functionSpace().createField<double>(
               atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
             auto view = atlas::array::make_view<double, 2>(field);
             atlas::Field inputField = fsetVec[ji][groups_[jg].varInModelFile_];
@@ -692,7 +776,7 @@ void FastLAM::setReadFields(const std::vector<oops::FieldSet3D> & fsetVec) {
           normalization_[jBin].reset(new oops::FieldSet3D(validTime_, comm_));
           for (size_t jg = 0; jg < groups_.size(); ++jg) {
             // Copy field
-            atlas::Field field = gdata_.functionSpace().createField<double>(
+            atlas::Field field = geometryData().functionSpace().createField<double>(
               atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
             auto view = atlas::array::make_view<double, 2>(field);
             atlas::Field inputField = fsetVec[ji][groups_[jg].varInModelFile_];
@@ -709,7 +793,7 @@ void FastLAM::setReadFields(const std::vector<oops::FieldSet3D> & fsetVec) {
       weight_[0].reset(new oops::FieldSet3D(validTime_, comm_));
       for (size_t jg = 0; jg < groups_.size(); ++jg) {
         // Copy field
-        atlas::Field field = gdata_.functionSpace().createField<double>(
+        atlas::Field field = geometryData().functionSpace().createField<double>(
           atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
         auto view = atlas::array::make_view<double, 2>(field);
         view.assign(1.0);
@@ -724,7 +808,7 @@ void FastLAM::setReadFields(const std::vector<oops::FieldSet3D> & fsetVec) {
       rh_.reset(new oops::FieldSet3D(validTime_, comm_));
       for (size_t jg = 0; jg < groups_.size(); ++jg) {
         // Copy field
-        atlas::Field field = gdata_.functionSpace().createField<double>(
+        atlas::Field field = geometryData().functionSpace().createField<double>(
           atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
         auto view = atlas::array::make_view<double, 2>(field);
         if (fsetVec[ji].has(groups_[jg].varInModelFile_)) {
@@ -744,7 +828,7 @@ void FastLAM::setReadFields(const std::vector<oops::FieldSet3D> & fsetVec) {
       rv_.reset(new oops::FieldSet3D(validTime_, comm_));
       for (size_t jg = 0; jg < groups_.size(); ++jg) {
         // Copy field
-        atlas::Field field = gdata_.functionSpace().createField<double>(
+        atlas::Field field = geometryData().functionSpace().createField<double>(
           atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
         auto view = atlas::array::make_view<double, 2>(field);
         if (fsetVec[ji].has(groups_[jg].varInModelFile_)) {
@@ -780,7 +864,7 @@ void FastLAM::directCalibration(const oops::FieldSets &) {
     // Create layers
     std::vector<std::unique_ptr<LayerBase>> layers;
     for (size_t jBin = 0; jBin < nLayers; ++jBin) {
-      data_[jg].emplace_back(LayerFactory::create(params_, fieldsMetaData_, gdata_,
+      data_[jg].emplace_back(LayerFactory::create(params_, fieldsMetaData_, geometryData(),
         groups_[jg].name_, groups_[jg].variables_, nx0_, ny0_, groups_[jg].nz0_));
     }
   }
@@ -847,6 +931,12 @@ void FastLAM::directCalibration(const oops::FieldSets &) {
   for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
     weight_[jBin]->sqrt();
   }
+
+  // Setup control vector size
+  setupCtlVecSize();
+
+  // Setup remote index
+  setupGlbIndex();
 
   oops::Log::trace() << classname() << "::calibration done" << std::endl;
 }
@@ -933,6 +1023,12 @@ void FastLAM::read() {
     weight_[jBin]->sqrt();
   }
 
+  // Setup control vector size
+  setupCtlVecSize();
+
+  // Setup remote index
+  setupGlbIndex();
+
   oops::Log::trace() << classname() << "::read done" << std::endl;
 }
 
@@ -1004,7 +1100,7 @@ std::vector<std::pair<eckit::LocalConfiguration, oops::FieldSet3D>> FastLAM::fie
     = params_.outputModelFilesConf.value().get_value_or({});
 
   // Ghost points
-  const auto ghostView = atlas::array::make_view<int, 1>(gdata_.functionSpace().ghost());
+  const auto ghostView = atlas::array::make_view<int, 1>(geometryData().functionSpace().ghost());
 
   for (const auto & conf : outputModelFilesConf) {
     // Get file configuration
@@ -1018,10 +1114,10 @@ std::vector<std::pair<eckit::LocalConfiguration, oops::FieldSet3D>> FastLAM::fie
       oops::FieldSet3D fset(validTime_, comm_);
 
       // Copy fields
-      for (const auto & var : activeVars_) {
+      for (const auto & var : centralVars()) {
         // Default: missing value
         const size_t nz0 = var.getLevels();
-        atlas::Field field = gdata_.functionSpace().createField<double>(
+        atlas::Field field = geometryData().functionSpace().createField<double>(
           atlas::option::name(var.name()) | atlas::option::levels(nz0));
         auto view = atlas::array::make_view<double, 2>(field);
         view.assign(util::missingValue<double>());
@@ -1044,10 +1140,10 @@ std::vector<std::pair<eckit::LocalConfiguration, oops::FieldSet3D>> FastLAM::fie
         oops::FieldSet3D fset(validTime_, comm_);
 
         // Copy fields
-        for (const auto & var : activeVars_) {
+        for (const auto & var : centralVars()) {
           // Default: missing value
           const size_t nz0 = var.getLevels();
-          atlas::Field field = gdata_.functionSpace().createField<double>(
+          atlas::Field field = geometryData().functionSpace().createField<double>(
             atlas::option::name(var.name()) | atlas::option::levels(nz0));
           auto view = atlas::array::make_view<double, 2>(field);
           view.assign(util::missingValue<double>());
@@ -1081,10 +1177,10 @@ std::vector<std::pair<eckit::LocalConfiguration, oops::FieldSet3D>> FastLAM::fie
         oops::FieldSet3D fset(validTime_, comm_);
 
         // Copy fields
-        for (const auto & var : activeVars_) {
+        for (const auto & var : centralVars()) {
           // Default: missing value
           const size_t nz0 = var.getLevels();
-          atlas::Field field = gdata_.functionSpace().createField<double>(
+          atlas::Field field = geometryData().functionSpace().createField<double>(
             atlas::option::name(var.name()) | atlas::option::levels(nz0));
           auto view = atlas::array::make_view<double, 2>(field);
           view.assign(util::missingValue<double>());
@@ -1112,10 +1208,10 @@ std::vector<std::pair<eckit::LocalConfiguration, oops::FieldSet3D>> FastLAM::fie
         oops::FieldSet3D fset(validTime_, comm_);
 
         // Copy fields
-        for (const auto & var : activeVars_) {
+        for (const auto & var : centralVars()) {
           // Default: missing value
           const size_t nz0 = var.getLevels();
-          atlas::Field field = gdata_.functionSpace().createField<double>(
+          atlas::Field field = geometryData().functionSpace().createField<double>(
             atlas::option::name(var.name()) | atlas::option::levels(nz0));
           auto view = atlas::array::make_view<double, 2>(field);
           view.assign(util::missingValue<double>());
@@ -1155,7 +1251,7 @@ void FastLAM::setupLengthScales() {
   oops::Log::trace() << classname() << "::setupLengthScales starting" << std::endl;
 
   // Ghost points
-  const auto ghostView = atlas::array::make_view<int, 1>(gdata_.functionSpace().ghost());
+  const auto ghostView = atlas::array::make_view<int, 1>(geometryData().functionSpace().ghost());
 
   // Get rh and rv from yaml
   if (!rh_) {
@@ -1191,7 +1287,7 @@ void FastLAM::setupLengthScales() {
       ASSERT(profile.size() > 0);
 
       // Copy to rh_
-      atlas::Field rhField = gdata_.functionSpace().createField<double>(
+      atlas::Field rhField = geometryData().functionSpace().createField<double>(
         atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
       auto rhView = atlas::array::make_view<double, 2>(rhField);
       for (size_t jnode0 = 0; jnode0 < nodes0_; ++jnode0) {
@@ -1238,7 +1334,7 @@ void FastLAM::setupLengthScales() {
       ASSERT(profile.size() > 0);
 
       // Copy to rv_
-      atlas::Field rvField = gdata_.functionSpace().createField<double>(
+      atlas::Field rvField = geometryData().functionSpace().createField<double>(
         atlas::option::name(groups_[jg].name_) | atlas::option::levels(groups_[jg].nz0_));
       auto rvView = atlas::array::make_view<double, 2>(rvField);
       for (size_t jnode0 = 0; jnode0 < nodes0_; ++jnode0) {
@@ -1313,15 +1409,34 @@ void FastLAM::setupWeight() {
   oops::Log::trace() << classname() << "::setupWeight starting" << std::endl;
 
   // Ghost points
-  const auto ghostView = atlas::array::make_view<int, 1>(gdata_.functionSpace().ghost());
+  const auto ghostView = atlas::array::make_view<int, 1>(geometryData().functionSpace().ghost());
 
   // Get function space and grid
-  const atlas::functionspace::StructuredColumns fs(gdata_.functionSpace());
+  const atlas::functionspace::StructuredColumns fs(geometryData().functionSpace());
   const atlas::StructuredGrid grid(fs.grid());
 
   // Index fields
   const auto indexX0View = atlas::array::make_indexview<int, 1>(fs.index_i());
   const auto indexY0View = atlas::array::make_indexview<int, 1>(fs.index_j());
+
+  // Get grid cell size field
+  cellSizeField_.resize(nodes0_);
+  for (size_t jnode0 = 0; jnode0 < nodes0_; ++jnode0) {
+    if (ghostView(jnode0) == 0) {
+      // Cell area
+      const int i0 = indexX0View(jnode0);
+      const int j0 = indexY0View(jnode0);
+      const int im = std::min(std::max(i0-1, 0), static_cast<int>(nx0_-1));
+      const int ip = std::min(std::max(i0+1, 0), static_cast<int>(nx0_-1));
+      const int jm = std::min(std::max(j0-1, 0), static_cast<int>(ny0_-1));
+      const int jp = std::min(std::max(j0+1, 0), static_cast<int>(ny0_-1));
+      const double dx = atlas::util::Earth().distance(grid.lonlat(ip, j0), grid.lonlat(im, j0))
+        /static_cast<double>(ip-im);
+      const double dy = atlas::util::Earth().distance(grid.lonlat(i0, jp), grid.lonlat(i0, jm))
+        /static_cast<double>(jp-jm);
+      cellSizeField_[jnode0] = std::sqrt(dx*dy);
+    }
+  }
 
   // Normalize rh
   for (size_t jg = 0; jg < groups_.size(); ++jg) {
@@ -1330,21 +1445,9 @@ void FastLAM::setupWeight() {
 
     for (size_t jnode0 = 0; jnode0 < nodes0_; ++jnode0) {
       if (ghostView(jnode0) == 0) {
-        // Cell area
-        const int i0 = indexX0View(jnode0);
-        const int j0 = indexY0View(jnode0);
-        const int im = std::min(std::max(i0-1, 0), static_cast<int>(nx0_-1));
-        const int ip = std::min(std::max(i0+1, 0), static_cast<int>(nx0_-1));
-        const int jm = std::min(std::max(j0-1, 0), static_cast<int>(ny0_-1));
-        const int jp = std::min(std::max(j0+1, 0), static_cast<int>(ny0_-1));
-        const double dx = atlas::util::Earth().distance(grid.lonlat(ip, j0), grid.lonlat(im, j0))
-          /static_cast<double>(ip-im);
-        const double dy = atlas::util::Earth().distance(grid.lonlat(i0, jp), grid.lonlat(i0, jm))
-          /static_cast<double>(jp-jm);
-
         // Normalize rh with cell area square-root
         for (size_t jz0 = 0; jz0 < groups_[jg].nz0_; ++jz0) {
-          rhView(jnode0, jz0) = rhView(jnode0, jz0)/std::sqrt(dx*dy);
+          rhView(jnode0, jz0) = rhView(jnode0, jz0)/cellSizeField_[jnode0];
         }
       }
     }
@@ -1466,11 +1569,62 @@ void FastLAM::setupResolution() {
 void FastLAM::setupReductionFactors() {
   oops::Log::trace() << classname() << "::setupReductionFactors starting" << std::endl;
 
-  for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
-    // Define reduction factors
+  // Initialize sampling length-scales
+  if (params_.srhFromYaml.value() != boost::none) {
+    // Ghost points
+    const auto ghostView = atlas::array::make_view<int, 1>(geometryData().functionSpace().ghost());
+
+    // Get min/max cell sizes
+    double minCellSize = std::numeric_limits<double>::max();
+    double maxCellSize = std::numeric_limits<double>::min();
+    for (size_t jnode0 = 0; jnode0 < nodes0_; ++jnode0) {
+      if (ghostView(jnode0) == 0) {
+        minCellSize = std::min(minCellSize, cellSizeField_[jnode0]);
+        maxCellSize = std::max(maxCellSize, cellSizeField_[jnode0]);
+      }
+    }
+    comm_.allReduceInPlace(minCellSize, eckit::mpi::min());
+    comm_.allReduceInPlace(maxCellSize, eckit::mpi::max());
+
+    // Average value
+    double srh = *params_.srhFromYaml.value();
+    srh = 0.5*(srh/minCellSize + srh/maxCellSize);
+
+    // Copy input value to srh_
     for (size_t jg = 0; jg < groups_.size(); ++jg) {
-      data_[jg][jBin]->rfh() = std::max(data_[jg][jBin]->rh()/data_[jg][jBin]->resol(), 1.0);
-      data_[jg][jBin]->rfv() = std::max(data_[jg][jBin]->rv()/data_[jg][jBin]->resol(), 1.0);
+      for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
+        data_[jg][jBin]->srh() = srh;
+      }
+    }
+  } else {
+    // Copy rh_ to srh_
+    for (size_t jg = 0; jg < groups_.size(); ++jg) {
+      for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
+        data_[jg][jBin]->srh() = data_[jg][jBin]->rh();
+      }
+    }
+  }
+  if (params_.srvFromYaml.value() != boost::none) {
+    // Copy input value to srv_
+    for (size_t jg = 0; jg < groups_.size(); ++jg) {
+      for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
+        data_[jg][jBin]->srv() = *params_.srvFromYaml.value();
+      }
+    }
+  } else {
+    // Copy rv_ to srv_
+    for (size_t jg = 0; jg < groups_.size(); ++jg) {
+      for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
+        data_[jg][jBin]->srv() = data_[jg][jBin]->rv();
+      }
+    }
+  }
+
+  for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
+    // Define reduction factors from sampling length-scales
+    for (size_t jg = 0; jg < groups_.size(); ++jg) {
+      data_[jg][jBin]->rfh() = std::max(data_[jg][jBin]->srh()/data_[jg][jBin]->resol(), 1.0);
+      data_[jg][jBin]->rfv() = std::max(data_[jg][jBin]->srv()/data_[jg][jBin]->resol(), 1.0);
     }
 
     if (params_.strategy.value() == "crossed") {
@@ -1489,6 +1643,96 @@ void FastLAM::setupReductionFactors() {
   }
 
   oops::Log::trace() << classname() << "::setupReductionFactors done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+void FastLAM::setupCtlVecSize() {
+  oops::Log::trace() << classname() << "::setupCtlVecSize starting" << std::endl;
+
+  // Initialization
+  ctlVecSize_ = 0;
+
+  // Loop over bins
+  for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
+    // Loop over groups
+    for (size_t jg = 0; jg < groups_.size(); ++jg) {
+      if (params_.strategy.value() == "univariate") {
+        // Univariate strategy
+        ctlVecSize_ += data_[jg][jBin]->ctlVecSize()*groups_[jg].variables_.size();
+      } else if (params_.strategy.value() == "duplicated") {
+        // Duplicated strategy
+        ctlVecSize_ += data_[jg][jBin]->ctlVecSize();
+      } else if (params_.strategy.value() == "crossed") {
+        // Crossed strategy
+        if (jg == 0) {
+          ctlVecSize_ += data_[jg][jBin]->ctlVecSize();
+        } else {
+          ASSERT(data_[jg][jBin]->ctlVecSize() == data_[0][jBin]->ctlVecSize());
+        }
+      } else {
+        // Wrong multivariate strategy
+        throw eckit::UserError("wrong multivariate strategy: " + params_.strategy.value(), Here());
+      }
+    }
+  }
+
+  oops::Log::trace() << classname() << "::setupCtlVecSize done" << std::endl;
+}
+
+// -----------------------------------------------------------------------------
+
+void FastLAM::setupGlbIndex() {
+  oops::Log::trace() << classname() << "::setupGlbIndex starting" << std::endl;
+
+  // Initialize offset
+  int offset = 0;
+
+  // Loop over bins
+  for (size_t jBin = 0; jBin < weight_.size(); ++jBin) {
+    // Loop over groups
+    for (size_t jg = 0; jg < groups_.size(); ++jg) {
+      // Get partial remote index
+      std::vector<int> partialGlbIndex = data_[jg][jBin]->ctlVecGlbIndex();
+
+      // Get global control vector size
+      int ctlVecGlbSize;
+      comm_.allReduce(static_cast<int>(data_[jg][jBin]->ctlVecSize()), ctlVecGlbSize,
+        eckit::mpi::sum());
+
+      if (params_.strategy.value() == "univariate") {
+        // Univariate strategy
+        for (size_t jvar = 0; jvar < groups_[jg].variables_.size(); ++jvar) {
+          for (size_t jcv = 0; jcv < data_[jg][jBin]->ctlVecSize(); ++jcv) {
+            glbIndex_.push_back(partialGlbIndex[jcv]+offset);
+          }
+          offset += ctlVecGlbSize;
+        }
+      } else if (params_.strategy.value() == "duplicated") {
+        // Duplicated strategy
+        for (size_t jcv = 0; jcv < data_[jg][jBin]->ctlVecSize(); ++jcv) {
+         glbIndex_.push_back(partialGlbIndex[jcv]+offset);
+        }
+        offset += ctlVecGlbSize;
+      } else if (params_.strategy.value() == "crossed") {
+        // Crossed strategy
+        if (jg == 0) {
+          for (size_t jcv = 0; jcv < data_[jg][jBin]->ctlVecSize(); ++jcv) {
+            glbIndex_.push_back(partialGlbIndex[jcv]+offset);
+          }
+          offset += ctlVecGlbSize;
+        }
+      } else {
+        // Wrong multivariate strategy
+        throw eckit::UserError("wrong multivariate strategy: " + params_.strategy.value(), Here());
+      }
+    }
+  }
+
+  // Check final size
+  ASSERT(glbIndex_.size() == ctlVecSize_);
+
+  oops::Log::trace() << classname() << "::setupGlbIndex done" << std::endl;
 }
 
 // -----------------------------------------------------------------------------
@@ -1544,12 +1788,12 @@ eckit::LocalConfiguration FastLAM::getFileConf(const eckit::mpi::Comm & comm,
   oops::Log::trace() << classname() << "::getFileConf starting" << std::endl;
 
   // Get number of MPI tasks and OpenMP threads
-  std::string mpi(std::to_string(comm.size()));
-  std::string omp("1");
+  const size_t mpi = comm.size();
+  size_t omp = 1;
 #ifdef _OPENMP
   # pragma omp parallel
   {
-    omp = std::to_string(omp_get_num_threads());
+    omp = omp_get_num_threads();
   }
 #endif
 
@@ -1557,8 +1801,7 @@ eckit::LocalConfiguration FastLAM::getFileConf(const eckit::mpi::Comm & comm,
   eckit::LocalConfiguration file = conf.getSubConfiguration("file");
 
   // Replace patterns
-  util::seekAndReplace(file, "_MPI_", mpi);
-  util::seekAndReplace(file, "_OMP_", omp);
+  setMPI(file, mpi, omp);
 
   oops::Log::trace() << classname() << "::getFileConf done" << std::endl;
   return file;

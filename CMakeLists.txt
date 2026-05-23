@@ -132,10 +132,24 @@ if( NOT EXISTS ${fullpath} )
     file( DOWNLOAD https://media.githubusercontent.com/media/jcsda/saber/develop/quench/data/landsea.nc ${fullpath} )
 endif()
 
-# Add subdirectories
-if( NOT DEFINED ENABLE_QUENCH )
-  set( ENABLE_QUENCH ON )
+# ECSABER compile definition required for OOPS
+if( ECSABER )
+  add_compile_definitions( ECSABER )
 endif()
+
+# ENABLE_EVIL compile definition required for OOPS
+if( ECEVIL )
+  add_compile_definitions( ECEVIL )
+endif()
+
+# Do not compile quench if the environment variable is not set
+if( NOT DEFINED ENABLE_QUENCH )
+    set( ENABLE_QUENCH OFF CACHE BOOL "Compile quench" )
+endif()
+
+# Add subdirectories
 add_subdirectory( oops_patch )
-add_subdirectory( vader )
-add_subdirectory( saber )
+if( ECSABER )
+    add_subdirectory( vader )
+    add_subdirectory( saber )
+endif()

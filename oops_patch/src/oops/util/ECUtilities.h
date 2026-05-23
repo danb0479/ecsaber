@@ -28,26 +28,10 @@
 #include "oops/base/Variables.h"
 #include "oops/interface/Geometry.h"
 #include "oops/interface/Increment.h"
+#include "oops/util/ECConfigFunctions.h"
 #include "oops/util/FieldSetHelpers.h"
 
 namespace util {
-
-// -----------------------------------------------------------------------------
-// Configuration
-// -----------------------------------------------------------------------------
-
-void setMember(eckit::LocalConfiguration &,
-               const size_t &);
-
-// -----------------------------------------------------------------------------
-
-void setMPI(eckit::LocalConfiguration & conf,
-            const int & mpi);
-
-// -----------------------------------------------------------------------------
-
-void expandEnsembleTemplate(eckit::LocalConfiguration &,
-                            const size_t &);
 
 // -----------------------------------------------------------------------------
 // Timestamp
@@ -91,7 +75,10 @@ const oops::GeometryData & geomData(const oops::Geometry<MODEL> & geom) {
 template <typename MODEL>
 oops::Variables<MODEL> templatedVars(const oops::JediVariables & vars) {
   eckit::LocalConfiguration varConf;
+  // For CY46
   varConf.set("variables list", vars.variables());
+  // For CY49
+  varConf.set("variables", vars.variables());
   return oops::Variables<MODEL>(varConf);
 }
 

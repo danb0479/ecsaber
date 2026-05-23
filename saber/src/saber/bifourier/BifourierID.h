@@ -51,12 +51,11 @@ class BifourierID : public SaberCentralBlockBase {
               const oops::FieldSet3D &);
   virtual ~BifourierID();
 
-  void randomize(oops::FieldSet3D &) const override;
-  void multiply(oops::FieldSet3D &) const override;
-
   size_t ctlVecSize() const override
     {return trans_->ctlVecSize();}
-
+  void randomCtlVec(atlas::Field & cv,
+                    const size_t & offset) const override
+    {trans_->randomCtlVec(cv, centralVars(), offset);}
   void multiplySqrt(const atlas::Field &,
                     oops::FieldSet3D &,
                     const size_t &) const override;
@@ -68,14 +67,8 @@ class BifourierID : public SaberCentralBlockBase {
     {}
 
  private:
-  // Model grid geometry data
-  const oops::GeometryData & gdata_;
-
   // Communicator
   const eckit::mpi::Comm & comm_;
-
-  // Active variables
-  const oops::JediVariables activeVars_;
 
   // Spectral transform
   const BifourierTransformStore transStore_;
