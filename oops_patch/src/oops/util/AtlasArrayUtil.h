@@ -8,7 +8,6 @@
 #pragma once
 
 #include <netcdf.h>
-#include <netcdf_par.h>
 #include <string>
 #include <type_traits>
 #include <vector>
