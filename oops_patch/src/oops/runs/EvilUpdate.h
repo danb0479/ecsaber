@@ -165,7 +165,7 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     // Setup variance reduction
     const eckit::LocalConfiguration varRedConfTemplate(fullConfig,
                                                        "variance reduction");
-    std::vector<double> varianceNorm;
+    // std::vector<double> varianceNorm;
 
     // Define linearizing state
     const State_ xb(xx.state()[0]);
@@ -263,7 +263,7 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     util::seekAndReplace(varRedConf, "%iteration%", 0, 0);
     util::setMPI(varRedConf, eckit::mpi::comm().size());
     variance.write(varRedConf);
-    varianceNorm.push_back(variance.norm());
+    // varianceNorm.push_back(variance.norm());
 
     // Convert ensemble of backgrounds perturbations from primal to dual space
     std::vector<Dual_> HXb;
@@ -493,16 +493,16 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
       util::seekAndReplace(varRedConf, "%iteration%", iiter, 0);
       util::setMPI(varRedConf, eckit::mpi::comm().size());
       variance.write(varRedConf);
-      varianceNorm.push_back(variance.norm());
+      // varianceNorm.push_back(variance.norm());
 
       // Compute variance reduction
-      double varianceReduction =
-          varianceNorm[iiter + 1] / varianceNorm[0] * 100.0;
-      std::streamsize ss = Log::test().precision();
-      Log::test() << "Update with Ritz pair #" << iiter << ": variance is "
-                        << std::fixed << std::setprecision(5) << varianceReduction
-                        << "% of the initial variance" << std::endl;
-      Log::test().precision(ss);
+      // double varianceReduction =
+      //     varianceNorm[iiter + 1] / varianceNorm[0] * 100.0;
+      // std::streamsize ss = Log::test().precision();
+      // Log::test() << "Update with Ritz pair #" << iiter << ": variance is "
+      //                   << std::fixed << std::setprecision(5) << varianceReduction
+      //                   << "% of the initial variance" << std::endl;
+      // Log::test().precision(ss);
     }
 
     // Compute and write ensemble of analyses
