@@ -146,6 +146,10 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     // Setup variables
     const eckit::LocalConfiguration varConfig(fullConfig, "variables");
     const Variables_ vars(varConfig);
+    std::vector<std::string> ecvVars;
+    if (varConfig.has("variables_ecv")) {
+      varConfig.get("variables_ecv", ecvVars);
+    }
 
     // Setup cost function
     const eckit::LocalConfiguration cfConf(fullConfig, "cost_function");
@@ -209,6 +213,8 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     // Setup ensemble of backgrounds perturbations
     eckit::LocalConfiguration ensConfig(fullConfig, "ensemble of backgrounds");
     size_t nens = ensConfig.getInt("members");
+    Log::info() << "EVIL ensemble size: " << nens
+          << ", ECV field count: " << ecvVars.size() << std::endl;
     util::expandEnsembleTemplate(ensConfig, nens);
     Ensemble_ Xb(xb.validTime(), ensConfig);
     std::vector<CtrlVec_> dvVec;
@@ -505,23 +511,37 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
       // Log::test().precision(ss);
     }
 
-    // Compute and write ensemble of analyses
-    Log::info() << "Compute and write ensemble of analyses" << std::endl;
-    eckit::LocalConfiguration xaPertConfTemplate(fullConfig, "ensemble of analyses");
-    util::expandEnsembleTemplate(xaPertConfTemplate, nens);
-    std::vector<eckit::LocalConfiguration> xaPertConfs =
-      xaPertConfTemplate.getSubConfigurations("state");
-    for (size_t ie = 0; ie < nens; ++ie) {
-      Xa[ie] *= std::sqrt(static_cast<double>(nens - 1));
-      util::setMPI(xaPertConfs[ie], eckit::mpi::comm().size());
-      if (fullConfig.has("analysis")) {
-        // Add analysis perturbations to the analysis and write
-        State_ xaPert(*xa);
-        xaPert += Xa[ie];
-        xaPert.write(xaPertConfs[ie]);
-      } else {
-        // Write analysis perturbations directly
-        Xa[ie].write(xaPertConfs[ie]);
+    // Write posterior variance before rescaling perturbations for member output.
+    if (fullConfig.has("posterior variance")) {
+      Increment_ posteriorVariance = Xa.variance();
+      eckit::LocalConfiguration posteriorVarianceConf(fullConfig,
+                                                       "posterior variance");
+      util::setMPI(posteriorVarianceConf, eckit::mpi::comm().size());
+      Log::info() << "Write posterior variance: "
+                  << posteriorVarianceConf.getString("filepath", ".") << "/"
+                  << posteriorVarianceConf.getString("filename") << std::endl;
+      posteriorVariance.write(posteriorVarianceConf);
+    }
+
+    // Compute and write ensemble of analyses when requested.
+    if (fullConfig.has("ensemble of analyses")) {
+      Log::info() << "Compute and write ensemble of analyses" << std::endl;
+      eckit::LocalConfiguration xaPertConfTemplate(fullConfig, "ensemble of analyses");
+      util::expandEnsembleTemplate(xaPertConfTemplate, nens);
+      std::vector<eckit::LocalConfiguration> xaPertConfs =
+        xaPertConfTemplate.getSubConfigurations("state");
+      for (size_t ie = 0; ie < nens; ++ie) {
+        Xa[ie] *= std::sqrt(static_cast<double>(nens - 1));
+        util::setMPI(xaPertConfs[ie], eckit::mpi::comm().size());
+        if (fullConfig.has("analysis")) {
+          // Add analysis perturbations to the analysis and write
+          State_ xaPert(*xa);
+          xaPert += Xa[ie];
+          xaPert.write(xaPertConfs[ie]);
+        } else {
+          // Write analysis perturbations directly
+          Xa[ie].write(xaPertConfs[ie]);
+        }
       }
     }
 
