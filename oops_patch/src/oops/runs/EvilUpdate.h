@@ -25,8 +25,10 @@
 #include "oops/assimilation/HMatrix.h"
 #include "oops/assimilation/HtMatrix.h"
 #include "oops/assimilation/RinvMatrix.h"
+#include "oops/assimilation/SpectralSqrtLMP.h"
 #include "oops/assimilation/instantiateCostFactory.h"
 #include "oops/assimilation/instantiateEvilMinFactory.h"
+#include "oops/assimilation/instantiateSqrtLMPFactory.h"
 #include "oops/base/Departures.h"
 #include "oops/base/Ensemble.h"
 #include "oops/base/Increment4D.h"
@@ -62,6 +64,7 @@ class EvilUpdate : public Application {
   using Increment4D_ = Increment4D<MODEL>;
   using Model_ = Model<MODEL>;
   using RinvMatrix_ = RinvMatrix<MODEL>;
+  using SqrtLMP_ = SpectralSqrtLMP<MODEL>;
   using State_ = State<MODEL>;
   using Variables_ = Variables<MODEL>;
 
@@ -71,6 +74,7 @@ class EvilUpdate : public Application {
     instantiateCostFactory<MODEL>();
     instantiateCovarFactory<MODEL>();
     instantiateEvilMinFactory<MODEL>();
+    instantiateSqrtLMPFactory<MODEL>();
     instantiateObsErrorFactory<MODEL>();
     instantiateTlmFactory<MODEL>();
   }
@@ -202,6 +206,32 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
       BMatrix.reset(new BMatrix_(*J));
     }
 
+    // The SQRTPLanczosEVIL Ritz vectors diagonalize P^{-1/2} A P^{-1/2},
+    // where A is the B-preconditioned Hessian and P is the inner-loop LMP.
+    // Restore the *processed* LMP checkpoint from that minimization.  It is
+    // already at the final resolution, orthogonalized and eigenvalue-capped;
+    // running postprocess() a second time would change the operator.
+    std::unique_ptr<SqrtLMP_> lmp;
+    bool needModelAuxRitz = false;
+    bool needObsAuxRitz = false;
+    if (evilConfig.has("preconditioner")) {
+      if (filter != "R" || solverSpace != "control" || !explicitRandomization) {
+        ABORT("EVIL preconditioner requires R filter, control space and explicit randomization");
+      }
+      const eckit::LocalConfiguration lmpConf(evilConfig, "preconditioner");
+      const eckit::LocalConfiguration lmpOptions(lmpConf, "configuration");
+      const eckit::LocalConfiguration lmpRestart(lmpConf, "restart");
+      const eckit::LocalConfiguration savedLmp(lmpRestart, "preconditioner");
+      needModelAuxRitz = savedLmp.has("ctlvecModAux");
+      needObsAuxRitz = savedLmp.has("ctlvecsObsAux");
+      lmp = SqrtLMPFactory<MODEL>::create(lmpOptions, *J);
+      lmp->restart(lmpRestart);
+      Log::info() << "Restored the EVIL minimizer preconditioner" << std::endl;
+    } else if (fullConfig.has("minimizer.preconditioner") &&
+               filter == "R" && solverSpace == "control") {
+      ABORT("EVIL needs the final minimizer preconditioner checkpoint");
+    }
+
     // Read analysis if available
     std::unique_ptr<State_> xa;
     if (fullConfig.has("analysis")) {
@@ -266,7 +296,7 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     // Compute background variance
     Increment_ variance = Xb.variance();
     eckit::LocalConfiguration varRedConf(varRedConfTemplate);
-    util::seekAndReplace(varRedConf, "%iteration%", 0, 0);
+    util::seekAndReplace(varRedConf, "%iteration%", -1, 0);
     util::setMPI(varRedConf, eckit::mpi::comm().size());
     variance.write(varRedConf);
     // varianceNorm.push_back(variance.norm());
@@ -363,6 +393,19 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     // Copy ensemble of backgrounds to initialize ensemble of analyses
     Ensemble_ Xa(Xb);
 
+    // In control space the posterior square root is P^{-1/2} K^{-1/2},
+    // K = P^{-1/2} A P^{-1/2}.  Apply P^{-1/2} to every background draw,
+    // including the components outside the retained Ritz subspace.
+    if (lmp && !directFormulation) {
+      CtrlVec_ preconditionedDv(J->jb());
+      CtrlInc_ preconditionedDx(J->jb());
+      for (size_t ie = 0; ie < nens; ++ie) {
+        lmp->inverseMultiplySqrt(dvVec[ie], preconditionedDv);
+        BMatrix->multiplySqrt(preconditionedDv, preconditionedDx);
+        Xa[ie] = preconditionedDx.state()[preconditionedDx.state().first()];
+      }
+    }
+
     // Set ensemble to zero for the direct formulation
     if ((filter == "D" || filter == "R") && directFormulation) {
       for (size_t ie = 0; ie < nens; ++ie) {
@@ -372,6 +415,10 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
 
     // Loop over Ritz pairs
     eckit::LocalConfiguration ritzConfTemplate(evilConfig, "ritz vectors");
+    if ((needModelAuxRitz && !ritzConfTemplate.has("ctlvecModAux")) ||
+        (needObsAuxRitz && !ritzConfTemplate.has("ctlvecsObsAux"))) {
+      ABORT("EVIL needs full control-space Ritz vectors for the minimizer preconditioner");
+    }
     for (size_t iiter = 0; iiter < niter; ++iiter) {
       // Prepare Ritz vectors configurations
       eckit::LocalConfiguration ritzCtlConf(ritzConfTemplate);
@@ -398,7 +445,13 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
 
         // Compute second Ritz vector in primal space
         ritzHatPrimal.reset(new CtrlInc_(J->jb()));
-        BMatrix->multiplySqrt(*ritzCtl, *ritzHatPrimal);
+        if (lmp) {
+          CtrlVec_ preconditionedRitz(J->jb());
+          lmp->inverseMultiplySqrt(*ritzCtl, preconditionedRitz);
+          BMatrix->multiplySqrt(preconditionedRitz, *ritzHatPrimal);
+        } else {
+          BMatrix->multiplySqrt(*ritzCtl, *ritzHatPrimal);
+        }
 
         if (filter == "D" || (filter == "R" && dvVec.size() == 0)) {
           // Compute first Ritz vector in primal space (WARNING: requires B inverse)
