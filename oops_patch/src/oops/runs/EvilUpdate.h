@@ -293,10 +293,10 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
       }
     }
 
-    // Compute background variance
+    // Preserve the background variance separately from Ritz-pair index 0.
     Increment_ variance = Xb.variance();
     eckit::LocalConfiguration varRedConf(varRedConfTemplate);
-    util::seekAndReplace(varRedConf, "%iteration%", -1, 0);
+    util::seekAndReplace(varRedConf, "%iteration%", "background");
     util::setMPI(varRedConf, eckit::mpi::comm().size());
     variance.write(varRedConf);
     // varianceNorm.push_back(variance.norm());
