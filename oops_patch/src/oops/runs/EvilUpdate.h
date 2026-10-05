@@ -10,7 +10,9 @@
 #include <cmath>
 #include <memory>
 #include <fstream>
+#include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "eckit/config/Configuration.h"
@@ -138,6 +140,11 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
 
     // Use explicit randomization
     const bool explicitRandomization = evilConfig.getBool("explicit randomization", false);
+    const bool deterministicECV = evilConfig.getBool("deterministic ECV variance", false);
+    if (deterministicECV && (filter != "R" || solverSpace != "control" ||
+                            !explicitRandomization || directFormulation)) {
+      ABORT("Deterministic ECV variance requires non-direct R-EVIL in control space");
+    }
 
     // Setup resolution
     const eckit::LocalConfiguration resolConfig(fullConfig, "resolution");
@@ -153,6 +160,13 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     std::vector<std::string> ecvVars;
     if (varConfig.has("variables_ecv")) {
       varConfig.get("variables_ecv", ecvVars);
+    }
+    // Save signed model-coordinate Ritz directions (log-space for flux ECVs),
+    // before any ensemble weight or
+    // variance calculation: h_i = U P^{-1/2} z_i in control-solver mode.
+    const bool writeECVRitz = evilConfig.getBool("write ECV ritz vectors", !ecvVars.empty());
+    if (writeECVRitz && ecvVars.empty()) {
+      ABORT("EVIL ECV Ritz output requires variables.variables_ecv");
     }
 
     // Setup cost function
@@ -242,7 +256,9 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
 
     // Setup ensemble of backgrounds perturbations
     eckit::LocalConfiguration ensConfig(fullConfig, "ensemble of backgrounds");
-    size_t nens = ensConfig.getInt("members");
+    const int requestedMembers = ensConfig.getInt("members");
+    if (requestedMembers < 2) ABORT("EVIL sampling requires at least two members");
+    const size_t nens = static_cast<size_t>(requestedMembers);
     Log::info() << "EVIL ensemble size: " << nens
           << ", ECV field count: " << ecvVars.size() << std::endl;
     util::expandEnsembleTemplate(ensConfig, nens);
@@ -389,6 +405,120 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     Log::info() << "Number of Ritz pairs: " << niter << " (max. " << niterMax
                       << ")" << std::endl;
     ASSERT(niter <= niterMax);
+    for (size_t ii = 0; ii < niter; ++ii) {
+      if (!std::isfinite(evals[ii]) || evals[ii] <= 0.0)
+        ABORT("EVIL requires finite, strictly positive Ritz eigenvalues");
+    }
+
+    eckit::LocalConfiguration ritzConfTemplate(evilConfig, "ritz vectors");
+    if ((needModelAuxRitz && !ritzConfTemplate.has("ctlvecModAux")) ||
+        (needObsAuxRitz && !ritzConfTemplate.has("ctlvecsObsAux"))) {
+      ABORT("EVIL needs full control-space Ritz vectors for the minimizer preconditioner");
+    }
+
+    // The state marginal also receives white auxiliary-control noise through
+    // P and the Ritz correction. Only the auxiliary span of these low-rank
+    // operators can reach the state: sample that span in its own dot product.
+    // This is exactly equivalent to full auxiliary white noise for state output,
+    // without adding model-specific random APIs or sampling inactive controls.
+    if (filter == "R" && solverSpace == "control" && explicitRandomization) {
+      using AuxDirection = std::pair<ModelAuxCtlVec<MODEL>, ObsAuxCtlVecs<MODEL>>;
+      std::vector<AuxDirection> auxiliaryBasis;
+      auto addAuxiliaryDirection = [&](const CtrlVec_ &v) {
+        AuxDirection a(v.modVar(), v.obsVar());
+        auto norm2 = [&]() { return a.first.dot_product_with(a.first)
+                                 + a.second.dot_product_with(a.second); };
+        const double initialNorm2 = norm2();
+        if (!std::isfinite(initialNorm2)) ABORT("Non-finite EVIL auxiliary direction");
+        if (initialNorm2 <= 0.0) return;
+        for (int pass = 0; pass < 2; ++pass) {
+          for (const auto &q : auxiliaryBasis) {
+            const double weight = a.first.dot_product_with(q.first)
+                                + a.second.dot_product_with(q.second);
+            a.first.axpy(-weight, q.first);
+            a.second.axpy(-weight, q.second);
+          }
+        }
+        const double length2 = norm2();
+        if (!std::isfinite(length2)) ABORT("Non-finite EVIL auxiliary basis norm");
+        if (length2 <= 1.0e-24 * initialNorm2) return;
+        const double scale = 1.0/std::sqrt(length2);
+        a.first *= scale;
+        a.second *= scale;
+        auxiliaryBasis.push_back(a);
+      };
+      if (lmp) for (const auto &v : lmp->vectors()) addAuxiliaryDirection(*v);
+      CtrlVec_ v(J->jb());
+      for (size_t ii = 0; ii < niter; ++ii) {
+        eckit::LocalConfiguration c(ritzConfTemplate);
+        util::seekAndReplace(c, "%iteration%", ii+1, 0);
+        util::setMPI(c, comm.size());
+        v.zero();
+        v.read(c);
+        addAuxiliaryDirection(v);
+      }
+      std::mt19937 generator(evilConfig.getInt("random seed", 1000));
+      std::normal_distribution<double> normal(0.0, 1.0);
+      for (const auto &q : auxiliaryBasis) {
+        std::vector<double> draws(nens, 0.0);
+        if (comm.rank() == 0) for (double &value : draws) value = normal(generator);
+        comm.broadcast(draws, 0);
+        double mean = 0.0;
+        for (double value : draws) mean += value/static_cast<double>(nens);
+        for (size_t ie = 0; ie < nens; ++ie) {
+          const double weight = (draws[ie]-mean)/std::sqrt(static_cast<double>(nens-1));
+          dvVec[ie].modVar().axpy(weight, q.first);
+          dvVec[ie].obsVar().axpy(weight, q.second);
+        }
+      }
+      Log::info() << "EVIL auxiliary sampling rank: " << auxiliaryBasis.size() << std::endl;
+    }
+
+    // diag(C) = diag(B) + sum_j (p_j^-1-1) (U u_j)^2
+    //                      + sum_i (theta_i^-1-1) (U P^-1/2 z_i)^2.
+    // No random estimate enters the cycled ECV diagonal. Atmospheric entries
+    // of this workspace are not meaningful and are never published.
+    std::unique_ptr<Increment_> ecvPosterior;
+    auto addDiagonal = [&](double coefficient, const Increment_ &direction) {
+      Increment_ square(direction);
+      square.schur_product_with(direction);
+      ecvPosterior->axpy(coefficient, square);
+    };
+    if (deterministicECV) {
+      if (ecvVars.empty() || J->jb().jbState().nstates() != 1)
+        ABORT("Deterministic ECV variance requires ECVs and a single background state");
+      const auto &state = J->jb().getFirstGuessIncrement().state();
+      ecvPosterior.reset(new Increment_(state[state.first()], false));
+      J->jb().jbState().covar().ecvVariance(*ecvPosterior);
+      eckit::LocalConfiguration priorConf;
+      priorConf.set("filename", "EVIL_prior_variance.cv");
+      priorConf.set("window_length", varRedConfTemplate.getString("window_length"));
+      priorConf.set("ecv_only", true);
+      priorConf.set("poolIO", false);
+      ecvPosterior->write(priorConf);
+      if (lmp) {
+        if (lmp->classname() != "RitzSqrtLMP" && lmp->classname() != "SpectralSqrtLMP")
+          ABORT("Deterministic ECV variance requires an orthonormal spectral LMP");
+        const auto &vectors = lmp->vectors();
+        const auto &values = lmp->eigenvalues();
+        ASSERT(vectors.size() == values.size());
+        CtrlInc_ direction(J->jb());
+        for (size_t ii = 0; ii < vectors.size(); ++ii) {
+          if (!std::isfinite(values[ii]) || values[ii] <= 0.0)
+            ABORT("Invalid eigenvalue in EVIL preconditioner");
+          for (size_t jj = 0; jj <= ii; ++jj) {
+            const double expected = ii == jj ? 1.0 : 0.0;
+            const double gram = vectors[ii]->dot_product_with(*vectors[jj]);
+            if (!std::isfinite(gram) || std::abs(gram-expected) > 1.0e-6)
+              ABORT("EVIL preconditioner vectors are not orthonormal");
+          }
+          BMatrix->multiplySqrt(*vectors[ii], direction);
+          addDiagonal(1.0/values[ii]-1.0, direction.state()[direction.state().first()]);
+        }
+      }
+      priorConf.set("filename", "EVIL_preconditioned_variance.cv");
+      ecvPosterior->write(priorConf);
+    }
 
     // Copy ensemble of backgrounds to initialize ensemble of analyses
     Ensemble_ Xa(Xb);
@@ -414,11 +544,6 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     }
 
     // Loop over Ritz pairs
-    eckit::LocalConfiguration ritzConfTemplate(evilConfig, "ritz vectors");
-    if ((needModelAuxRitz && !ritzConfTemplate.has("ctlvecModAux")) ||
-        (needObsAuxRitz && !ritzConfTemplate.has("ctlvecsObsAux"))) {
-      ABORT("EVIL needs full control-space Ritz vectors for the minimizer preconditioner");
-    }
     for (size_t iiter = 0; iiter < niter; ++iiter) {
       // Prepare Ritz vectors configurations
       eckit::LocalConfiguration ritzCtlConf(ritzConfTemplate);
@@ -440,8 +565,12 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
       if (solverSpace == "control") {
         // Read Ritz vector in control space
         ritzCtl.reset(new CtrlVec_(J->jb()));
+        ritzCtl->zero();
         util::setMPI(ritzCtlConf, eckit::mpi::comm().size());
         ritzCtl->read(ritzCtlConf);
+        const double ritzNorm2 = ritzCtl->dot_product_with(*ritzCtl);
+        if (!std::isfinite(ritzNorm2) || std::abs(ritzNorm2-1.0) > 1.0e-6)
+          ABORT("EVIL Ritz vector is not normalized in the full control metric");
 
         // Compute second Ritz vector in primal space
         ritzHatPrimal.reset(new CtrlInc_(J->jb()));
@@ -519,6 +648,27 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
         BMatrix->multiply(*ritzBarPrimal, *ritzHatPrimal);
       }
 
+      if (deterministicECV) {
+        addDiagonal(1.0/evals[iiter]-1.0,
+                    ritzHatPrimal->state()[ritzHatPrimal->state().first()]);
+      }
+
+      if (writeECVRitz) {
+        // Use the IFS increment GRIB writer, restricted to its ECV container.
+        // One-based numbering matches the saved control-space z_i files.
+        // All temporal ECV slots in the first state are written, as for Xb/Xa.
+        eckit::LocalConfiguration ecvRitzConf;
+        const std::string filename = "EVIL_ritz_h_" + std::to_string(iiter + 1) + ".grib";
+        ecvRitzConf.set("filename", filename);
+        ecvRitzConf.set("window_length", varRedConfTemplate.getString("window_length"));
+        ecvRitzConf.set("ecv_only", true);
+        ecvRitzConf.set("poolIO", false);
+        Log::info() << "Write ECV Ritz direction " << iiter + 1
+                    << " (eigenvalue " << evals[iiter] << "): ECV_"
+                    << filename << std::endl;
+        ritzHatPrimal->state()[ritzHatPrimal->state().first()].write(ecvRitzConf);
+      }
+
       // Update analysis perturbations
       for (size_t ie = 0; ie < nens; ++ie) {
         // Compute weight
@@ -574,6 +724,16 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
                   << posteriorVarianceConf.getString("filepath", ".") << "/"
                   << posteriorVarianceConf.getString("filename") << std::endl;
       posteriorVariance.write(posteriorVarianceConf);
+      if (deterministicECV) {
+        // Replace only the ECV companion; retain the sampled atmospheric file.
+        eckit::LocalConfiguration ecvConf;
+        ecvConf.set("filename", posteriorVarianceConf.getString("filename"));
+        ecvConf.set("window_length", posteriorVarianceConf.getString("window_length"));
+        ecvConf.set("ecv_only", true);
+        ecvConf.set("poolIO", false);
+        ecvPosterior->write(ecvConf);
+        Log::info() << "EVIL: published deterministic ECV posterior variance" << std::endl;
+      }
     }
 
     // Compute and write ensemble of analyses when requested.
