@@ -12,6 +12,8 @@
 #pragma once
 
 #include <cmath>
+#include <algorithm>
+#include <limits>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -175,6 +177,8 @@ double SQRTPLanczosEVILMinimizer<MODEL>::solve(CtrlVec_ &dv, CtrlVec_ &rr,
   const size_t &maxIter = SQRTMinimizer<MODEL>::ninner_;
   const size_t &minIter = SQRTMinimizer<MODEL>::ninnerMin_;
   const double &tolerance = SQRTMinimizer<MODEL>::gnreduc_;
+  const size_t spectralMin = conf_.getInt("spectral minimum iterations", minIter);
+  const size_t spectralTarget = conf_.getInt("number of ritz pairs", maxIter);
   const double &costJ0Jb = SQRTMinimizer<MODEL>::costJ0Jb_;
   const double &costJ0JoJc = SQRTMinimizer<MODEL>::costJ0JoJc_;
   const CtrlVec_ &gradJb = *(SQRTMinimizer<MODEL>::gradJb_);
@@ -205,6 +209,8 @@ double SQRTPLanczosEVILMinimizer<MODEL>::solve(CtrlVec_ &dv, CtrlVec_ &rr,
   // beta_{0} = sqrt( v_{0}^T v_{0} )
   double beta = sqrt(dot_product(*vv, *vv));
   const double beta0 = beta;
+  if (!std::isfinite(beta0) || beta0 == 0.0)
+    ABORT("SQRTPLanczosEVIL: invalid/zero initial residual; cannot extract a spectrum");
 
   // v_{1} = r_{0} / beta_{0}
   *vv *= 1.0 / beta;
@@ -222,6 +228,9 @@ double SQRTPLanczosEVILMinimizer<MODEL>::solve(CtrlVec_ &dv, CtrlVec_ &rr,
   std::unique_ptr<CtrlVec_> zz(new CtrlVec_(rr, false));
   std::unique_ptr<CtrlVec_> mds(new CtrlVec_(dv, false));
   std::unique_ptr<CtrlVec_> ds(new CtrlVec_(dv, false));
+  ds->zero();
+  // Once analysis convergence is reached, ds and its cost remain frozen.
+  // Further Lanczos iterations only extend the posterior spectral subspace.
   while (jiter < maxIter) {
     size_t jiterp1 = jiter + 1;
     Log::info() << "SQRTPLanczosEVIL Starting Iteration " << jiterp1 << std::endl;
@@ -244,7 +253,7 @@ double SQRTPLanczosEVILMinimizer<MODEL>::solve(CtrlVec_ &dv, CtrlVec_ &rr,
 
     // alpha_{i} = v_{i+1}^T v_{i}
     double alpha = dot_product(ritzPairs_.vVEC(jiter), *vv);
-    if (alpha <= 0.0) {
+    if (!std::isfinite(alpha) || alpha <= 0.0) {
       soft_error_messages_.push_back(
           "SQRTPLanczosEVIL: stopping J'' not positive definite");
       break;
@@ -261,46 +270,54 @@ double SQRTPLanczosEVILMinimizer<MODEL>::solve(CtrlVec_ &dv, CtrlVec_ &rr,
 
     // beta_{i+1} = sqrt( vv_{i+1}^t, vv_{i+1} )
     beta = sqrt(dot_product(*vv, *vv));
+    if (!std::isfinite(beta)) ABORT("SQRTPLanczosEVIL: non-finite Lanczos residual");
+    const bool breakdown = beta <= 64.0 * std::numeric_limits<double>::epsilon()
+                                      * std::abs(alpha);
 
     // v_{i+1} = v_{i+1} / beta_{i+1}
-    *vv *= 1.0 / beta;
+    if (breakdown) {
+      vv->zero();
+    } else {
+      *vv *= 1.0 / beta;
+    }
 
     // vvecs[i+1] = v_{i+1}
     ritzPairs_.vVEC().push_back(std::shared_ptr<CtrlVec_>(new CtrlVec_(*vv)));
 
     ritzPairs_.alphas().push_back(alpha);
 
-    if (jiter == 0) {
-      ss.push_back(beta0 / alpha);
-      dd.push_back(beta0);
-    } else {
-      // Solve the tridiagonal system T_{i} s_{i} = beta0 * e_1
-      dd.push_back(beta0 * dot_product(ritzPairs_.vVEC(0), *vv));
-      TriDiagSolve(ritzPairs_.alphas(), ritzPairs_.betas(), dd, ss);
-    }
-
-    ritzPairs_.betas().push_back(beta);
+    if (!convergenceReached) {
+      if (jiter == 0) {
+        ss.push_back(beta0 / alpha);
+        dd.push_back(beta0);
+      } else {
+        // Solve the tridiagonal system T_{i} s_{i} = beta0 * e_1
+        dd.push_back(beta0 * dot_product(ritzPairs_.vVEC(0), *vv));
+        TriDiagSolve(ritzPairs_.alphas(), ritzPairs_.betas(), dd, ss);
+      }
 
     // Reconstruct the control variable in the B preconditioned space
-    mds->zero();
-    for (size_t jj = 0; jj < ss.size(); ++jj) {
-      mds->axpy(ss[jj], ritzPairs_.vVEC(jj));
-    }
+      mds->zero();
+      for (size_t jj = 0; jj < ss.size(); ++jj) {
+        mds->axpy(ss[jj], ritzPairs_.vVEC(jj));
+      }
 
     // Transform the control variable back to B preconditioned space
-    lmp_->inverseMultiplySqrt(*mds, *ds);
+      lmp_->inverseMultiplySqrt(*mds, *ds);
 
     // Compute the quadratic cost function
-    this->calcQuadCost(dv, *mds, *ds, rr, gradJb, lclassicChaVar);
+      this->calcQuadCost(dv, *mds, *ds, rr, gradJb, lclassicChaVar);
+    }
+    ritzPairs_.betas().push_back(beta);
 
     // Compute the Ritz information
     const bool ritzErrorDetected = this->calcRitzInformation();
 
     // Gradient norm in precond metric --> sqrt(r'z) --> beta * s_{i}
-    double gradNorm = beta * std::abs(ss[jiter]);
+    double gradNorm = convergenceReached ? 0.0 : beta * std::abs(ss.back());
     double gradNormReduction = gradNorm / beta0;
 
-    Log::info() << "SQRTPLanczosEVIL end of iteration " << jiterp1 << std::endl
+    if (!convergenceReached) Log::info() << "SQRTPLanczosEVIL end of iteration " << jiterp1 << std::endl
                 << "  Gradient norm (" << std::setw(2) << jiterp1
                 << ") = " << util::full_precision(gradNorm) << std::endl
                 << "  Gradient norm reduction (" << std::setw(2) << jiterp1
@@ -308,25 +325,28 @@ double SQRTPLanczosEVILMinimizer<MODEL>::solve(CtrlVec_ &dv, CtrlVec_ &rr,
                 << std::endl;
 
     // Convergence criterion
-    if (linfoConv) {
+    if (!convergenceReached && linfoConv) {
       // Information content based convergence criterion
       //  - Information content defined as 0.5 dv^T dv
       //  - We should measure the change in the solution vector length
       //    in the un-preconditioned metric
-      //  - This would require additional call to the preconditioner
+      // ds is already available after P^-1/2; no additional application needed.
       double zdfi_old = zdfi;
-      zdfi = costJbCurrentMinPrecSpace_;
-      ASSERT(zdfi != 0.0);
-      normReduction = (zdfi - zdfi_old) / zdfi;
+      zdfi = 0.5 * dot_product(*ds, *ds);
+      normReduction = zdfi == 0.0 ? 0.0 : std::abs((zdfi - zdfi_old) / zdfi);
       Log::info() << "  Relative information content gain (" << std::setw(2)
                   << jiterp1 << ") = " << util::full_precision(normReduction)
                   << std::endl;
-    } else {
+    } else if (!convergenceReached) {
       // Gradient reduction based convergence criterion
       normReduction = gradNormReduction;
     }
-    if (normReduction < tolerance && jiter >= minIter)
+    if (!convergenceReached && normReduction < tolerance && jiterp1 >= minIter) {
       convergenceReached = true;
+      Log::info() << "EVIL: analysis converged at iteration " << jiterp1
+                  << "; freezing analysis and continuing spectral extraction" << std::endl;
+      UtHtRinvHU.computeDiagnostics(ss, true);
+    }
 
     util::LogbookWriter<double> log_norm("NormReduction", normReduction);
 
@@ -338,10 +358,11 @@ double SQRTPLanczosEVILMinimizer<MODEL>::solve(CtrlVec_ &dv, CtrlVec_ &rr,
     ++jiter;
 
     // Compute online diagnostics
-    UtHtRinvHU.computeDiagnostics(ss, convergenceReached || (jiter == maxIter));
+    if (!convergenceReached) UtHtRinvHU.computeDiagnostics(ss, jiter == maxIter);
 
     // Check if convergence criteria are met
-    if (convergenceReached || ritzErrorDetected) break;
+    if (ritzErrorDetected || breakdown ||
+        (convergenceReached && jiter >= spectralMin && eig_.size() >= spectralTarget)) break;
   }
   // Free memory
   mrr.reset();
@@ -501,7 +522,10 @@ void SQRTPLanczosEVILMinimizer<MODEL>::calcQuadCost(
     ABORT("SQRTPLanczosEVIL: Fatal error detected: negative quadratic J");
 
   // 2. Check if the quadratic cost function is decreasing monotonically
-  if (costJm1_ > 0 && costJ_ > costJm1_)
+  const double roundoff = 64.0 * std::numeric_limits<double>::epsilon()
+                          * std::max({1.0, std::abs(costJ0_), std::abs(costJm1_)});
+  if (!std::isfinite(costJ_)) ABORT("SQRTPLanczosEVIL: non-finite quadratic J");
+  if (costJm1_ > 0 && costJ_ > costJm1_ + roundoff)
     ABORT("SQRTPLanczosEVIL: Fatal error detected: growing quadratic J");
 
   costJm1_ = costJ_;
@@ -529,6 +553,7 @@ bool SQRTPLanczosEVILMinimizer<MODEL>::calcRitzInformation() {
   bool ritzErrorDetected = false;
 
   if (nvec > 0) {
+    const bool hadConvergedRitz = !eig_.empty();
     eig_.clear();
     erreig_.clear();
     erreiglm_.clear();
@@ -542,11 +567,11 @@ bool SQRTPLanczosEVILMinimizer<MODEL>::calcRitzInformation() {
     //  Compute error bounds and order Ritz values (largest to smallest)
     for (int jiter = nvec - 1; jiter >= 0; --jiter) {
       double lambda = ritzvals[jiter];
-      if (lambda < 0) {
+      if (!std::isfinite(lambda) || lambda <= 0) {
         //  NEGATIVE RITZ VALUE DETECTED"
         ritzErrorDetected = true;
         soft_error_messages_.push_back("Negative Ritz value detected");
-        break;
+        return true;
       }
       double erritz = std::abs(ritzvecs[jiter][nvec - 1] * ritzPairs_.betas()[nvec - 1]);
       double erritzlm = 0.0001 * lambda;
@@ -557,7 +582,7 @@ bool SQRTPLanczosEVILMinimizer<MODEL>::calcRitzInformation() {
     std::reverse(ritzvals.begin(), ritzvals.end());
 
     // Leading eigenvalue explosion test
-    if (eig_.size() > 0) {
+    if (hadConvergedRitz && itheta1_ < ritzvals.size()) {
       if (ritzvals[itheta1_] > 1.01 * ztheta1_) {
         // RITZ VALUES EXPLODE!
         ritzErrorDetected = true;

@@ -8,6 +8,9 @@
 #pragma once
 
 #include <fstream>
+#include <cmath>
+#include <iomanip>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -70,10 +73,14 @@ void RitzPairs<VECTOR>::process(const eckit::Configuration & conf,
   Log::trace() << "RitzPairs::process start" << std::endl;
 
   // Get number of Ritz pairs
-  const int jiter = vVEC_.size() - 1;
+  const int jiter = alphas_.size();
+  ASSERT(betas_.size() == alphas_.size());
+  ASSERT(vVEC_.size() >= alphas_.size());
+  if (jiter == 0) ABORT("No Lanczos steps available for Ritz export");
 
   // Get Ritz convergence tolerance
-  double ritzTol = conf.getDouble("ritz tolerance", 1.0);
+  double ritzTol = conf.getDouble("ritz tolerance", 1.0e-4);
+  if (!std::isfinite(ritzTol) || ritzTol <= 0.0) ABORT("Invalid Ritz tolerance");
 
   // Compute eigenpairs
   Log::info() << "Compute eigenpairs" << std::endl;
@@ -87,8 +94,10 @@ void RitzPairs<VECTOR>::process(const eckit::Configuration & conf,
   std::vector<double> ritzVal;
   for (int iiter1 = jiter - 1; iiter1 >= 0; --iiter1) {
     // Compute convergence bound
-    double ebnd =
-        std::abs(betas_[iiter1] * evecs[jiter - 1][iiter1]) / alphas_[iiter1];
+    const double theta = evals[iiter1];
+    const double ebnd = (std::isfinite(theta) && theta > 0.0)
+        ? std::abs(betas_.back() * evecs[iiter1][jiter - 1]) / theta
+        : std::numeric_limits<double>::infinity();
 
     if (ebnd < ritzTol) {
       Log::test() << "Accept Ritz pair #" << (jiter - iiter1) << std::endl;
@@ -110,7 +119,7 @@ void RitzPairs<VECTOR>::process(const eckit::Configuration & conf,
       // Write control or first Ritz vector
       eckit::LocalConfiguration ritzBarConf(ritzConfTemplate);
       util::seekAndReplace(ritzBarConf, "%pattern%", "bar");
-      util::seekAndReplace(ritzBarConf, "%iteration%", jiter - iiter1, 0);
+      util::seekAndReplace(ritzBarConf, "%iteration%", ritzVal.size(), 0);
       util::setMPI(ritzBarConf, eckit::mpi::comm().size());
       ritzBar.write(ritzBarConf);
 
@@ -130,7 +139,7 @@ void RitzPairs<VECTOR>::process(const eckit::Configuration & conf,
         // Write second Ritz vector
         eckit::LocalConfiguration ritzHatConf(ritzConfTemplate);
         util::seekAndReplace(ritzHatConf, "%pattern%", "hat");
-        util::seekAndReplace(ritzHatConf, "%iteration%", jiter - iiter1, 0);
+        util::seekAndReplace(ritzHatConf, "%iteration%", ritzVal.size(), 0);
         util::setMPI(ritzHatConf, eckit::mpi::comm().size());
         ritzHat.write(ritzHatConf);
       }
@@ -146,6 +155,7 @@ void RitzPairs<VECTOR>::process(const eckit::Configuration & conf,
   if (comm.rank() == 0) {
     std::ofstream ritzValFile(conf.getString("eigenvalues").c_str());
     if (!ritzValFile.is_open()) ABORT("Unable to open eigenvalues file");
+    ritzValFile << std::setprecision(std::numeric_limits<double>::max_digits10);
     for (const auto &val : ritzVal) {
       ritzValFile << val << std::endl;
     }
