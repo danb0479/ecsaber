@@ -97,7 +97,7 @@ containing:
   + (\bar{z}^p, \hat{z}^p) in primal space,
   + (\bar{z}^d, \hat{z}^d) in dual space
 
-The eigen vectors are linked:
+Without an additional inner-loop preconditioner, the eigenvectors are linked:
 - In primal space: \hat{z}^p = B \bar{z}^p
 - In dual space: \hat{z}^d = HBH^T \bar{z}^d
 - Between control and primal spaces: \hat{z}^p = U z^c and z^c = U^T \bar{z}^p
@@ -118,6 +118,19 @@ where:
     where y_k = R^{1/2} \eta is a random observations perturbation
   + D-EVIL: w^D_{kl} = -(1 - 1/\sqrt{theta_l}) (\bar{z}^p_l)^T x^b_k
   + R-EVIL: w^S_{kl} = -(1 - 1/\sqrt{theta_l}) (\bar{z}^p_l)^T x^r_k
+
+For explicit, non-direct R-EVIL in control space with an additional LMP P,
+the saved pairs instead approximate K z_i = theta_i z_i, where
+K = P^{-1/2} A P^{-1/2} and A is the Hessian in OOPS control coordinates
+(including its JbMatrix block, not necessarily the identity for bias controls).
+The model-space direction is then h_i = U P^{-1/2} z_i, not U z_i.
+For a normalized white control draw xi_k, the update is
+  x^a_k = U P^{-1/2} xi_k
+          + sum_i (theta_i^{-1/2} - 1) (z_i^T xi_k) h_i.
+Thus P^{-1/2} acts on both the baseline draw and the Ritz directions; the
+projection weights use xi_k before applying P^{-1/2}. The unpreconditioned
+relations above are recovered when P = I. Transposes use the full control
+dot product, including state, model-auxiliary and observation-auxiliary parts.
 
 Reference:
 https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
@@ -164,10 +177,25 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     // Save signed model-coordinate Ritz directions (log-space for flux ECVs),
     // before any ensemble weight or
     // variance calculation: h_i = U P^{-1/2} z_i in control-solver mode.
-    const bool writeECVRitz = evilConfig.getBool("write ECV ritz vectors", !ecvVars.empty());
+    const bool writeECVRitz = evilConfig.getBool("write ECV ritz vectors",
+        evilConfig.has("variance diagnostics") ? false : !ecvVars.empty());
     if (writeECVRitz && ecvVars.empty()) {
       ABORT("EVIL ECV Ritz output requires variables.variables_ecv");
     }
+    // An explicit policy suppresses diagnostics in production. Standalone
+    // legacy configurations retain their old variance-block behaviour.
+    const bool explicitDiagnostics = evilConfig.has("variance diagnostics");
+    const std::string varianceDiagnostics = evilConfig.getString(
+        "variance diagnostics", fullConfig.has("variance reduction") ? "all" : "none");
+    const std::string diagnosticFields = evilConfig.getString("variance diagnostic fields", "full");
+    if (varianceDiagnostics != "none" && varianceDiagnostics != "final" &&
+        varianceDiagnostics != "all") ABORT("Invalid EVIL variance diagnostics policy");
+    if (diagnosticFields != "ecv" && diagnosticFields != "full")
+      ABORT("Invalid EVIL variance diagnostic fields");
+    if (varianceDiagnostics != "none" && diagnosticFields == "ecv" && ecvVars.empty())
+      ABORT("EVIL ECV variance diagnostics require variables.variables_ecv");
+    const bool writeECVVariance = evilConfig.getBool("write ECV variance diagnostics",
+                                                   !explicitDiagnostics);
 
     // Setup cost function
     const eckit::LocalConfiguration cfConf(fullConfig, "cost_function");
@@ -185,9 +213,25 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     J->linearize(xx, iterconfs[0], post);
 
     // Setup variance reduction
-    const eckit::LocalConfiguration varRedConfTemplate(fullConfig,
-                                                       "variance reduction");
-    // std::vector<double> varianceNorm;
+    eckit::LocalConfiguration outputConf;
+    if (fullConfig.has("variance output")) {
+      outputConf = eckit::LocalConfiguration(fullConfig, "variance output");
+    } else if (fullConfig.has("variance reduction")) {
+      outputConf = eckit::LocalConfiguration(fullConfig, "variance reduction");
+    }
+    eckit::LocalConfiguration varRedConfTemplate(outputConf);
+    if (fullConfig.has("variance reduction"))
+      varRedConfTemplate = eckit::LocalConfiguration(fullConfig, "variance reduction");
+    if (varianceDiagnostics != "none" && !fullConfig.has("variance reduction"))
+      ABORT("EVIL variance diagnostics require a variance reduction output template");
+    auto writeSampleVariance = [&](const Ensemble_ &ensemble, const std::string &index) {
+      Increment_ variance = ensemble.variance();
+      eckit::LocalConfiguration conf(varRedConfTemplate);
+      util::seekAndReplace(conf, "%iteration%", index);
+      if (diagnosticFields == "ecv") conf.set("ecv_only", true);
+      util::setMPI(conf, eckit::mpi::comm().size());
+      variance.write(conf);
+    };
 
     // Define linearizing state
     const State_ xb(xx.state()[0]);
@@ -310,12 +354,7 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     }
 
     // Preserve the background variance separately from Ritz-pair index 0.
-    Increment_ variance = Xb.variance();
-    eckit::LocalConfiguration varRedConf(varRedConfTemplate);
-    util::seekAndReplace(varRedConf, "%iteration%", "background");
-    util::setMPI(varRedConf, eckit::mpi::comm().size());
-    variance.write(varRedConf);
-    // varianceNorm.push_back(variance.norm());
+    if (varianceDiagnostics != "none") writeSampleVariance(Xb, "background");
 
     // Convert ensemble of backgrounds perturbations from primal to dual space
     std::vector<Dual_> HXb;
@@ -492,10 +531,10 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
       J->jb().jbState().covar().ecvVariance(*ecvPosterior);
       eckit::LocalConfiguration priorConf;
       priorConf.set("filename", "EVIL_prior_variance.cv");
-      priorConf.set("window_length", varRedConfTemplate.getString("window_length"));
+      priorConf.set("window_length", outputConf.getString("window_length"));
       priorConf.set("ecv_only", true);
       priorConf.set("poolIO", false);
-      ecvPosterior->write(priorConf);
+      if (writeECVVariance) ecvPosterior->write(priorConf);
       if (lmp) {
         if (lmp->classname() != "RitzSqrtLMP" && lmp->classname() != "SpectralSqrtLMP")
           ABORT("Deterministic ECV variance requires an orthonormal spectral LMP");
@@ -517,7 +556,7 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
         }
       }
       priorConf.set("filename", "EVIL_preconditioned_variance.cv");
-      ecvPosterior->write(priorConf);
+      if (writeECVVariance) ecvPosterior->write(priorConf);
     }
 
     // Copy ensemble of backgrounds to initialize ensemble of analyses
@@ -660,7 +699,7 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
         eckit::LocalConfiguration ecvRitzConf;
         const std::string filename = "EVIL_ritz_h_" + std::to_string(iiter + 1) + ".grib";
         ecvRitzConf.set("filename", filename);
-        ecvRitzConf.set("window_length", varRedConfTemplate.getString("window_length"));
+        ecvRitzConf.set("window_length", outputConf.getString("window_length"));
         ecvRitzConf.set("ecv_only", true);
         ecvRitzConf.set("poolIO", false);
         Log::info() << "Write ECV Ritz direction " << iiter + 1
@@ -697,38 +736,34 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
       }
 
       // Compute analysis variance
-      Increment_ variance = Xa.variance();
-      eckit::LocalConfiguration varRedConf(varRedConfTemplate);
-      util::seekAndReplace(varRedConf, "%iteration%", iiter, 0);
-      util::setMPI(varRedConf, eckit::mpi::comm().size());
-      variance.write(varRedConf);
-      // varianceNorm.push_back(variance.norm());
+      if (varianceDiagnostics == "all") writeSampleVariance(Xa, std::to_string(iiter));
+    }
 
-      // Compute variance reduction
-      // double varianceReduction =
-      //     varianceNorm[iiter + 1] / varianceNorm[0] * 100.0;
-      // std::streamsize ss = Log::test().precision();
-      // Log::test() << "Update with Ritz pair #" << iiter << ": variance is "
-      //                   << std::fixed << std::setprecision(5) << varianceReduction
-      //                   << "% of the initial variance" << std::endl;
-      // Log::test().precision(ss);
+    if (varianceDiagnostics == "final") writeSampleVariance(Xa, "final");
+    if (deterministicECV && writeECVVariance && !fullConfig.has("posterior variance")) {
+      eckit::LocalConfiguration conf(outputConf);
+      conf.set("filename", "EVIL_posterior_variance.cv");
+      conf.set("ecv_only", true);
+      conf.set("poolIO", false);
+      ecvPosterior->write(conf);
     }
 
     // Write posterior variance before rescaling perturbations for member output.
     if (fullConfig.has("posterior variance")) {
-      Increment_ posteriorVariance = Xa.variance();
       eckit::LocalConfiguration posteriorVarianceConf(fullConfig,
                                                        "posterior variance");
       util::setMPI(posteriorVarianceConf, eckit::mpi::comm().size());
       Log::info() << "Write posterior variance: "
                   << posteriorVarianceConf.getString("filepath", ".") << "/"
                   << posteriorVarianceConf.getString("filename") << std::endl;
-      posteriorVariance.write(posteriorVarianceConf);
+      if (!deterministicECV || !posteriorVarianceConf.getBool("ecv_only", false)) {
+        Increment_ posteriorVariance = Xa.variance();
+        posteriorVariance.write(posteriorVarianceConf);
+      }
       if (deterministicECV) {
-        // Replace only the ECV companion; retain the sampled atmospheric file.
-        eckit::LocalConfiguration ecvConf;
-        ecvConf.set("filename", posteriorVarianceConf.getString("filename"));
-        ecvConf.set("window_length", posteriorVarianceConf.getString("window_length"));
+        // ECV-only production writes the deterministic diagonal directly.
+        // Legacy full-field output still retains its sampled atmosphere.
+        eckit::LocalConfiguration ecvConf(posteriorVarianceConf);
         ecvConf.set("ecv_only", true);
         ecvConf.set("poolIO", false);
         ecvPosterior->write(ecvConf);

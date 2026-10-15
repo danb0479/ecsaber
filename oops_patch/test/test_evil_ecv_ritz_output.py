@@ -66,8 +66,8 @@ struct ControlIncrement {
 };
 void check(size_t iiter, bool writeECVRitz) {
   std::unique_ptr<ControlIncrement> ritzHatPrimal(new ControlIncrement);
-  eckit::LocalConfiguration varRedConfTemplate;
-  varRedConfTemplate.set("window_length", std::string("PT12H"));
+  eckit::LocalConfiguration outputConf;
+  outputConf.set("window_length", std::string("PT12H"));
   std::vector<double> evals(iiter + 1, 10.0);
 ''' + output + r'''
   const auto &h = ritzHatPrimal->state().h;
