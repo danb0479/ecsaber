@@ -32,6 +32,7 @@ namespace eckit {
 struct Configuration {
  std::map<std::string,double> numbers;
  std::map<std::string,std::string> strings;
+ bool has(std::string key)const{return numbers.count(key)||strings.count(key);}
  double getDouble(std::string key,double fallback) const {
   auto it=numbers.find(key);return it==numbers.end()?fallback:it->second;
  }
@@ -83,6 +84,47 @@ double dot_product(const Vec&a,const Vec&b){double s=0;for(size_t i=0;i<a.data.s
 
 
 class CompiledContracts(unittest.TestCase):
+    def test_linearization_restores_input_first_guess_before_building_operators(self):
+        source = (PATCH / "src/oops/runs/EvilUpdate.h").read_text()
+        block = source.split("    // Initialize first guess from background\n", 1)[1].split(
+            "    // Setup variance reduction\n", 1)[0]
+        fixture = r'''
+struct Guess {
+ double state=1.,modelAux=2.,obsAux=3.;
+ Guess()=default;
+ Guess(const Guess&)=default;
+ void read(const eckit::Configuration&){state=11.;modelAux=12.;obsAux=13.;}
+};
+struct Background {Guess getBackground()const{return Guess();}};
+struct Cost {
+ Background jb()const{return Background();}
+ Guess linearized;
+ template<class P>void linearize(const Guess& guess,const eckit::Configuration&,P&){linearized=guess;}
+};
+template<class S>struct PostProcessor {};
+struct Config:eckit::Configuration {
+ int iteration=0;
+ void get(std::string,std::vector<eckit::LocalConfiguration>& iterations)const{
+  eckit::LocalConfiguration value;value.numbers["iteration"]=iteration;iterations={value};
+ }
+};
+void run(Cost* J,const Config& fullConfig,const eckit::Configuration& evilConfig){
+ using CtrlVariable_=Guess;using State_=Guess;
+''' + block + r'''
+}
+int main(){
+ Cost cost;Config config;eckit::Configuration evil;
+ run(&cost,config,evil);assert(cost.linearized.state==1.);
+ config.iteration=2;
+ bool rejected=false;try{run(&cost,config,evil);}catch(const std::runtime_error&){rejected=true;}
+ assert(rejected);
+ evil.numbers["linearization first guess"]=1.;
+ run(&cost,config,evil);
+ assert(cost.linearized.state==11.&&cost.linearized.modelAux==12.&&cost.linearized.obsAux==13.);
+}
+'''
+        self.compile_run(fixture)
+
     def compile_run(self, source):
         compiler = shutil.which("c++")
         if not compiler:

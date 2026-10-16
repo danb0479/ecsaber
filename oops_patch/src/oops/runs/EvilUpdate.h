@@ -176,12 +176,19 @@ https://journals.ametsoc.org/view/journals/mwre/144/10/mwr-d-15-0252.1.xml
     Log::trace() << "EvilUpdate: cost function has been set up" << std::endl;
 
     // Initialize first guess from background
-    const CtrlVariable_ xx(J->jb().getBackground());
+    CtrlVariable_ xx(J->jb().getBackground());
 
     // Linearize cost function
     PostProcessor<State_> post;
     std::vector<eckit::LocalConfiguration> iterconfs;
     fullConfig.get("variational.iteration", iterconfs);
+    if (iterconfs.empty()) ABORT("EVIL requires a linearization iteration");
+    if (evilConfig.has("linearization first guess")) {
+      xx.read(eckit::LocalConfiguration(evilConfig, "linearization first guess"));
+      Log::info() << "EVIL: restored final minimization input first guess" << std::endl;
+    } else if (evilConfig.getInt("linearization iteration", iterconfs[0].getInt("iteration", 0)) != 0) {
+      ABORT("EVIL requires the final minimization input first guess for restarted outer loops");
+    }
     J->linearize(xx, iterconfs[0], post);
 
     // Setup variance reduction
